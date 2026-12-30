@@ -1,0 +1,215 @@
+name: Build custom BiliSail APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: "Upstream tag, for example v1.3.4+7 (empty = latest stable GitHub release)"
+        type: string
+        required: false
+        default: ""
+      force_build:
+        description: "Rebuild even if the custom release for this version already exists"
+        type: boolean
+        default: false
+  schedule:
+    # 03:17 UTC = 11:17 Beijing time.
+    - cron: "17 3 * * *"
+  push:
+    branches:
+      - master
+      - main
+
+permissions:
+  contents: write
+
+concurrency:
+  group: custom-bilisail-apk
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Resolve upstream version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      version: ${{ steps.plan.outputs.version }}
+      release_tag: ${{ steps.plan.outputs.release_tag }}
+      should_build: ${{ steps.plan.outputs.should_build }}
+    steps:
+      - name: Decide what to build
+        id: plan
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          INPUT_TAG: ${{ inputs.upstream_tag }}
+          FORCE_BUILD: ${{ inputs.force_build }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          tag="${INPUT_TAG:-}"
+          if [ -z "$tag" ]; then
+            tag=$(gh api repos/CKopoer/BiliSail/releases/latest --jq .tag_name)
+          fi
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+\+[0-9]+$ ]]; then
+            echo "::error::Unsupported upstream tag '$tag'. Expected a tag such as v1.3.4+7."
+            exit 1
+          fi
+          version="${tag#v}"
+          release_tag="v$version"
+          should_build=false
+          if [ "$EVENT_NAME" = "push" ] || [ "${FORCE_BUILD:-false}" = "true" ]; then
+            should_build=true
+          elif ! gh release view "$release_tag" -R "$REPOSITORY" >/dev/null 2>&1; then
+            should_build=true
+          fi
+          {
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "release_tag=$release_tag"
+            echo "should_build=$should_build"
+          } >> "$GITHUB_OUTPUT"
+          echo "Upstream $tag; custom release $release_tag; build=$should_build"
+
+  build:
+    name: Build and publish arm64 test APK
+    needs: plan
+    if: needs.plan.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Check out upstream at the selected release
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: CKopoer/BiliSail
+          ref: ${{ needs.plan.outputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check out the customization patch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.sha }}
+          path: custom
+          persist-credentials: false
+
+      - name: Apply the customization patch
+        shell: bash
+        env:
+          EXPECTED_VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          patch="custom/patches/custom.patch"
+          if ! git apply --index --whitespace=nowarn "$patch"; then
+            echo "Patch did not apply directly; trying a three-way apply against the recorded base."
+            git apply --3way --index --whitespace=nowarn "$patch"
+          fi
+          version=$(sed -n 's/^version:[[:space:]]*//p' pubspec.yaml | head -n 1 | tr -d '\r')
+          if [ "$version" != "$EXPECTED_VERSION" ]; then
+            echo "::error::pubspec version '$version' does not match upstream tag version '$EXPECTED_VERSION'."
+            exit 1
+          fi
+
+      - name: Set up Java for Android
+        uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android NDK and user home
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'ndk;28.2.13676358'
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          echo "ANDROID_USER_HOME=$HOME/.android" >> "$GITHUB_ENV"
+          echo "GRADLE_OPTS=${GRADLE_OPTS:-} -Dorg.gradle.vfs.watch=false" >> "$GITHUB_ENV"
+
+      - name: Ensure the python command exists
+        shell: bash
+        run: command -v python >/dev/null || sudo ln -sf "$(command -v python3)" /usr/local/bin/python
+
+      - name: Restore pinned Flutter and Pub
+        uses: ./.github/actions/restore-flutter
+
+      - name: Fetch application dependencies
+        shell: pwsh
+        run: flutter pub get
+
+      - name: Analyze patched Dart
+        shell: pwsh
+        run: dart analyze lib packages/bili_api/lib
+
+      - name: Restore the stable signing identity
+        shell: pwsh
+        env:
+          CUSTOM_ANDROID_KEYSTORE_BASE64: ${{ secrets.CUSTOM_ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:CUSTOM_ANDROID_KEYSTORE_BASE64)) {
+            throw 'Missing repository secret CUSTOM_ANDROID_KEYSTORE_BASE64.'
+          }
+          $android = Join-Path $HOME '.android'
+          New-Item -ItemType Directory -Force -Path $android | Out-Null
+          [IO.File]::WriteAllBytes(
+            (Join-Path $android 'debug.keystore'),
+            [Convert]::FromBase64String($env:CUSTOM_ANDROID_KEYSTORE_BASE64)
+          )
+          New-Item -ItemType Directory -Force -Path 'build/development/android-arm64' | Out-Null
+          Set-Content -LiteralPath 'build/development/android-arm64/signing-certificate.sha256' -Encoding utf8 -Value '8f768a38c8acd5abe683e360927681892bac601fa3d6f9882f2a1a8e8ecc68b7'
+
+      - name: Build custom test APK
+        shell: pwsh
+        env:
+          BILISAIL_UPDATE_REPOSITORY: ${{ github.repository }}
+        run: ./tool/build-android-development.ps1 -Target android-arm64 -Mode Release
+
+      - name: Prepare release assets
+        shell: pwsh
+        run: |
+          $version = '${{ needs.plan.outputs.version }}'
+          $source = 'build/development/android-arm64/BiliSail-test-arm64-Release.apk'
+          if (!(Test-Path -LiteralPath $source)) { throw "APK was not produced: $source" }
+          New-Item -ItemType Directory -Force -Path release | Out-Null
+          $apk = "release/BiliSail-$version-android-arm64.apk"
+          Copy-Item -LiteralPath $source -Destination $apk
+          $hash = (Get-FileHash -LiteralPath $apk -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -LiteralPath "$apk.sha256" -Value $hash -Encoding utf8
+          "APK_SHA256=$hash" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: BiliSail-test-${{ needs.plan.outputs.version }}-android-arm64
+          path: release/*
+          if-no-files-found: error
+
+      - name: Publish custom GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
+          UPSTREAM_TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          apk="release/BiliSail-${VERSION}-android-arm64.apk"
+          if gh release view "$RELEASE_TAG" -R "$REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "$apk" "$apk.sha256" -R "$REPOSITORY" --clobber
+          else
+            notes=$(cat <<EOF
+          Custom BiliSail test build based on upstream ${UPSTREAM_TAG}.
+
+          Included: local uploader/title/category filtering, local hidden videos, local channel/topic blocking for App and Web/desktop recommendations, dynamic unread badge, and the custom update endpoint.
+
+          This APK is signed with the stable local test signing key and has package id dev.bilisail.bilisail.test. Install it over an older custom test build; do not uninstall first.
+          EOF
+          )
+          gh release create "$RELEASE_TAG" "$apk" "$apk.sha256" -R "$REPOSITORY" \
+            --title "BiliSail 测试版 ${VERSION}（定制）" \
+            --notes "$notes" \
+            --target "$GITHUB_SHA"
+          fi

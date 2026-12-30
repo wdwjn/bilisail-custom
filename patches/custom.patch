@@ -1,0 +1,4586 @@
+diff --git a/lib/app/bili_app.dart b/lib/app/bili_app.dart
+index 8f87215257f39a940978ceea390fd326f2403109..9393ad8020d38139864297ea769350f0d233b909 100644
+--- a/lib/app/bili_app.dart
++++ b/lib/app/bili_app.dart
+@@ -24,6 +24,7 @@ import '../features/downloads/presentation/download_dialog.dart';
+ import '../features/auth/presentation/account_button.dart';
+ import '../features/feed/application/feed_controller.dart';
+ import '../features/feed/application/watch_later_removal_controller.dart';
++import '../features/feed/application/dynamic_updates_controller.dart';
+ import '../features/messages/application/messages_controller.dart';
+ import '../features/search/application/search_controller.dart';
+ import '../features/video/application/video_controller.dart';
+@@ -44,6 +45,7 @@ import '../features/library/application/library_controller.dart';
+ import '../features/playback/presentation/playback_panel.dart';
+ import '../features/playback/application/playback_session.dart';
+ import '../features/playback/presentation/playback_snapshot_builder.dart';
++import '../features/local_blacklist/application/local_blacklist_controller.dart';
+ import '../features/settings/application/settings_controller.dart';
+ import '../features/settings/presentation/app_update_host.dart';
+ import '../features/settings/domain/app_settings.dart';
+@@ -138,6 +140,13 @@ class _BiliAppState extends ConsumerState<BiliApp> {
+         onError: (Object _, StackTrace _) => binding.allowFirstFrame(),
+       ),
+     );
++    // Start loading the local blacklist before the first feed paints so its
++    // filters are applied without waiting for a later interaction.
++    unawaited(
++      ref
++          .read(localBlacklistProvider.future)
++          .then<void>((_) {}, onError: (Object _, StackTrace _) {}),
++    );
+     _router = createBiliRouter(
+       onExitRequested: widget.dependencies.close,
+       onActivateBrowser: () => unawaited(widget.dependencies.window.activate()),
+@@ -471,6 +480,9 @@ class _BiliAppState extends ConsumerState<BiliApp> {
+       onResume: () {
+         unawaited(widget.dependencies.session.checkAppSession());
+         _checkHomeBadge();
++        if (ref.exists(dynamicUpdatesProvider)) {
++          unawaited(ref.read(dynamicUpdatesProvider.notifier).check());
++        }
+       },
+       onExitRequested: () async {
+         await widget.dependencies.close();
+diff --git a/lib/app/dependencies.dart b/lib/app/dependencies.dart
+index 01fd9e75d58b257f0086bdd76197c1e1ab867a3c..953adfd17abcb8e38586da794ea046f99f0cfab9 100644
+--- a/lib/app/dependencies.dart
++++ b/lib/app/dependencies.dart
+@@ -86,6 +86,7 @@ import '../features/feed/data/api_feed_repository.dart';
+ import '../features/feed/data/app_recommendation_identity_store.dart';
+ import '../features/feed/application/app_recommendation_identity.dart';
+ import '../features/feed/application/home_controller.dart';
++import '../features/feed/application/dynamic_updates_controller.dart';
+ import '../features/feed/application/watch_later_removal_controller.dart';
+ import '../features/feed/data/api_home_repository.dart';
+ import '../features/feed/application/favorite_folder_controller.dart';
+@@ -109,6 +110,7 @@ import '../features/video/application/video_comments_controller.dart';
+ import '../features/comments/data/api_comments_repository.dart';
+ import '../features/comments/application/comments_controller.dart';
+ import '../shared/application/bilibili_link_resolver.dart';
++import '../shared/application/video_tag_lookup_provider.dart';
+ import '../shared/data/public_bilibili_link_repository.dart';
+ import '../features/article/application/article_provider.dart';
+ import '../features/article/data/api_article_repository.dart';
+@@ -147,6 +149,12 @@ import '../features/live/application/live_controller.dart';
+ import '../features/live/data/api_live_repository.dart';
+ import '../features/live/application/live_card_preview_controller.dart';
+ import '../features/playback/data/local_progress_store.dart';
++import '../features/local_blacklist/application/local_blacklist_controller.dart';
++import '../features/local_blacklist/application/local_hidden_videos_controller.dart';
++import '../features/local_blacklist/application/local_blocked_channels_controller.dart';
++import '../features/local_blacklist/data/settings_local_hidden_video_repository.dart';
++import '../features/local_blacklist/data/settings_local_blocked_channel_repository.dart';
++import '../features/local_blacklist/data/sqlite_local_blacklist_repository.dart';
+ import '../features/settings/application/settings_controller.dart';
+ import '../features/settings/application/cdn_speed_test_controller.dart';
+ import '../features/settings/data/api_cdn_speed_test_repository.dart';
+@@ -816,6 +824,13 @@ class AppDependencies {
+             accountScope: () => session.accountScope,
+           ),
+         ),
++        dynamicUpdatesRepositoryProvider.overrideWithValue(
++          ApiHomeRepository(
++            HomeClient(api),
++            requests,
++            accountScope: () => session.accountScope,
++          ),
++        ),
+         guestLiveRecommendationsProvider.overrideWith(
+           (ref) => ApiHomeRepository(
+             HomeClient(_guestFeed.api),
+@@ -917,6 +932,9 @@ class AppDependencies {
+         videoExtrasRepositoryProvider.overrideWithValue(
+           ApiVideoExtrasRepository(api, requests),
+         ),
++        videoTagLookupProvider.overrideWithValue(
++          ApiVideoExtrasRepository(api, requests),
++        ),
+         commentImagePickerProvider.overrideWithValue(pickCommentImages),
+         videoCommentsRepositoryProvider.overrideWithValue(
+           ApiCommentsRepository(
+@@ -973,6 +991,15 @@ class AppDependencies {
+           ),
+         ),
+         settingsRepositoryProvider.overrideWithValue(settings),
++        localBlacklistRepositoryProvider.overrideWithValue(
++          SqliteLocalBlacklistRepository(database),
++        ),
++        localHiddenVideoRepositoryProvider.overrideWithValue(
++          SettingsLocalHiddenVideoRepository(database),
++        ),
++        localBlockedChannelRepositoryProvider.overrideWithValue(
++          SettingsLocalBlockedChannelRepository(database),
++        ),
+         quickSetupRepositoryProvider.overrideWith(
+           (_) => playback.sessions.isEmpty ? settings : null,
+         ),
+diff --git a/lib/app/router.dart b/lib/app/router.dart
+index 175975e04661506bd5fd74a552771bfbaa785bbb..78d0f57172138edd43af436c97fb84dbd3e16fe0 100644
+--- a/lib/app/router.dart
++++ b/lib/app/router.dart
+@@ -559,6 +559,7 @@ final class _WorkspacePage extends ConsumerWidget {
+   Widget _featuredPage(BuildContext context, Uri location) => Consumer(
+     builder: (context, ref, _) {
+       final settings = ref.watch(recommendationSettingsProvider);
++      final recommendationFilter = ref.watch(recommendationFilterProvider);
+       final repo = ref.watch(
+         settings.featuredAsGuest
+             ? guestFeedRepositoryProvider
+@@ -629,13 +630,13 @@ final class _WorkspacePage extends ConsumerWidget {
+           source,
+           identityRevision,
+           settings.featuredAsGuest,
+-          settings.filterKey,
++          recommendationFilter.key,
+           seed,
+         )),
+         createController: () => FeaturedFeedController(
+           repo as FeaturedFeedRepository,
+           source,
+-          RecommendationFilter(settings),
++          recommendationFilter,
+           seed: seed,
+         ),
+         splitWidth:
+diff --git a/lib/app/shell.dart b/lib/app/shell.dart
+index 7e25466ded1ee757ad309ed17fca2da1dfa207bb..beff78e51269846a2d51ad6bcec57274247753b7 100644
+--- a/lib/app/shell.dart
++++ b/lib/app/shell.dart
+@@ -8,7 +8,11 @@ import 'package:flutter/gestures.dart';
+ import 'package:flutter/rendering.dart' show OverflowBoxFit;
+ import 'package:flutter/services.dart';
+ import 'package:flutter_riverpod/flutter_riverpod.dart'
+-    show ProviderContainer, ProviderScope, UncontrolledProviderScope;
++    show
++        ProviderContainer,
++        ProviderScope,
++        ProviderSubscription,
++        UncontrolledProviderScope;
+ import 'package:go_router/go_router.dart';
+ 
+ import '../domain/course_address.dart';
+@@ -16,6 +20,7 @@ import '../core/platform/macos_application_window.dart';
+ import '../core/platform/window_caption.dart';
+ import '../core/platform/window_service.dart';
+ import '../core/platform/window_size_policy.dart';
++import '../features/feed/application/dynamic_updates_controller.dart';
+ import '../features/feed/domain/home_channel.dart';
+ import '../features/playback/application/playback_manager.dart';
+ import '../features/playback/presentation/playback_snapshot_builder.dart';
+@@ -2399,8 +2404,12 @@ final class _BiliAppShellState extends State<BiliAppShell>
+                           mainAxisAlignment: MainAxisAlignment.center,
+                           children: [
+                             if (extended) ...[
+-                              Icon(
+-                                _sectionIcon(item, selected: item == section),
++                              _NavSectionIcon(
++                                section: item,
++                                icon: _sectionIcon(
++                                  item,
++                                  selected: item == section,
++                                ),
+                                 size: 21,
+                               ),
+                               const SizedBox(width: 10),
+@@ -2429,6 +2438,7 @@ final class _BiliAppShellState extends State<BiliAppShell>
+       VoidCallback onTap, {
+       Key? key,
+       bool iconOnly = false,
++      WorkspaceSection? section,
+     }) => Padding(
+       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+       child: Tooltip(
+@@ -2452,8 +2462,9 @@ final class _BiliAppShellState extends State<BiliAppShell>
+                 ),
+                 child: iconOnly
+                     ? Center(
+-                        child: Icon(
+-                          icon,
++                        child: _NavSectionIcon(
++                          section: section,
++                          icon: icon,
+                           size: 21,
+                           color: selected
+                               ? colors.primary
+@@ -2463,8 +2474,9 @@ final class _BiliAppShellState extends State<BiliAppShell>
+                     : extended
+                     ? Row(
+                         children: [
+-                          Icon(
+-                            icon,
++                          _NavSectionIcon(
++                            section: section,
++                            icon: icon,
+                             size: 21,
+                             color: selected
+                                 ? colors.primary
+@@ -2490,8 +2502,9 @@ final class _BiliAppShellState extends State<BiliAppShell>
+                       )
+                     : Column(
+                         children: [
+-                          Icon(
+-                            icon,
++                          _NavSectionIcon(
++                            section: section,
++                            icon: icon,
+                             size: 21,
+                             color: selected
+                                 ? colors.primary
+@@ -2570,6 +2583,7 @@ final class _BiliAppShellState extends State<BiliAppShell>
+                       !_frameTab(context).isPlayback && section == item,
+                       () => _selectSection(item, compact: _compactChannels),
+                       key: ValueKey('workspace-nav-${item.name}'),
++                      section: item,
+                     ),
+                 ],
+               ),
+@@ -2679,9 +2693,14 @@ final class _BiliAppShellState extends State<BiliAppShell>
+         for (final item in sections)
+           NavigationDestination(
+             key: ValueKey('workspace-bottom-${item.name}'),
+-            icon: Icon(_sectionIcon(item), size: _bottomNavigationIconSize),
+-            selectedIcon: Icon(
+-              _sectionIcon(item, selected: true),
++            icon: _NavSectionIcon(
++              section: item,
++              icon: _sectionIcon(item),
++              size: _bottomNavigationIconSize,
++            ),
++            selectedIcon: _NavSectionIcon(
++              section: item,
++              icon: _sectionIcon(item, selected: true),
+               size: _bottomNavigationIconSize,
+             ),
+             label: item.label,
+@@ -2730,8 +2749,9 @@ final class _BiliAppShellState extends State<BiliAppShell>
+                                     const NavigationIndicator(
+                                       animation: kAlwaysDismissedAnimation,
+                                     ),
+-                                    Icon(
+-                                      _sectionIcon(section),
++                                    _NavSectionIcon(
++                                      section: section,
++                                      icon: _sectionIcon(section),
+                                       size: _bottomNavigationIconSize,
+                                       color: colors.onSurfaceVariant,
+                                     ),
+@@ -3261,6 +3281,94 @@ final class _BiliAppShellState extends State<BiliAppShell>
+   );
+ }
+ 
++/// Section icon with the unread dynamic count. The shell is also rendered in
++/// minimal test trees without a ProviderScope, so subscribing manually keeps
++/// those trees working and leaves non-dynamic sections completely untouched.
++final class _NavSectionIcon extends StatefulWidget {
++  const _NavSectionIcon({
++    required this.section,
++    required this.icon,
++    this.size,
++    this.color,
++  });
++
++  final WorkspaceSection? section;
++  final IconData icon;
++  final double? size;
++  final Color? color;
++
++  @override
++  State<_NavSectionIcon> createState() => _NavSectionIconState();
++}
++
++final class _NavSectionIconState extends State<_NavSectionIcon> {
++  ProviderContainer? _container;
++  ProviderSubscription<DynamicUpdatesState>? _subscription;
++  int _count = 0;
++
++  @override
++  void didChangeDependencies() {
++    super.didChangeDependencies();
++    _syncSubscription();
++  }
++
++  @override
++  void didUpdateWidget(covariant _NavSectionIcon oldWidget) {
++    super.didUpdateWidget(oldWidget);
++    if (oldWidget.section != widget.section) _syncSubscription();
++  }
++
++  void _syncSubscription() {
++    if (widget.section != WorkspaceSection.dynamic) {
++      _subscription?.close();
++      _subscription = null;
++      _container = null;
++      _count = 0;
++      return;
++    }
++    ProviderContainer? container;
++    try {
++      container = ProviderScope.containerOf(context, listen: false);
++    } on StateError {
++      container = null;
++    }
++    if (identical(container, _container) && _subscription != null) return;
++    _subscription?.close();
++    _subscription = null;
++    _container = container;
++    if (container == null) {
++      _count = 0;
++      return;
++    }
++    _count = container.read(dynamicUpdatesProvider).count;
++    _subscription = container.listen(dynamicUpdatesProvider, (_, next) {
++      final count = next.count;
++      if (!mounted || count == _count) return;
++      setState(() => _count = count);
++    });
++  }
++
++  @override
++  void dispose() {
++    _subscription?.close();
++    super.dispose();
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    final iconWidget = Icon(
++      widget.icon,
++      size: widget.size,
++      color: widget.color,
++    );
++    if (_count <= 0) return iconWidget;
++    return Badge(
++      label: Text(_count > 99 ? '99+' : '$_count'),
++      child: iconWidget,
++    );
++  }
++}
++
+ // Rounded Material surfaces apply color changes immediately. Tween only the
+ // fill so the InkWell, focus and pointer targets stay in place.
+ class _SelectionSurface extends StatelessWidget {
+diff --git a/lib/core/platform/external_links.dart b/lib/core/platform/external_links.dart
+index 94b7a0630705101cd8ef3a66099b716618c58f56..a169ded998b322ad20502953f88f82cdef4be657 100644
+--- a/lib/core/platform/external_links.dart
++++ b/lib/core/platform/external_links.dart
+@@ -1,6 +1,8 @@
+ import 'package:flutter_riverpod/flutter_riverpod.dart';
+ import 'package:url_launcher/url_launcher.dart';
+ 
++import '../../domain/app_update_repository.dart';
++
+ /// Comment links may point to any public HTTP(S) site. No credentials are added.
+ final webLinkOpenerProvider = Provider<Future<bool> Function(Uri)>(
+   (ref) => (uri) async {
+@@ -36,12 +38,13 @@ bool isAllowedExternalLink(Uri uri) {
+   }.contains(uri.host)) {
+     return true;
+   }
++  if (!isAppUpdateRepositoryPath(appUpdateRepositoryPath)) return false;
+   return uri.host == 'github.com' &&
+       !uri.hasQuery &&
+       !uri.hasFragment &&
+-      (uri.path == '/CKopoer/BiliSail' ||
+-          uri.path == '/CKopoer/BiliSail/releases' ||
++      (uri.path == '/$appUpdateRepositoryPath' ||
++          uri.path == '/$appUpdateRepositoryPath/releases' ||
+           (uri.pathSegments.length == 5 &&
+               uri.pathSegments.take(4).join('/') ==
+-                  'CKopoer/BiliSail/releases/tag'));
++                  '$appUpdateRepositoryPath/releases/tag'));
+ }
+diff --git a/lib/core/storage/app_database.dart b/lib/core/storage/app_database.dart
+index 2f39371702a273d450cb1ef5d4cf7dcf310889bc..6fdb302214777d3e68142596215ed24ad2963a81 100644
+--- a/lib/core/storage/app_database.dart
++++ b/lib/core/storage/app_database.dart
+@@ -20,7 +20,7 @@ class AppDatabase extends GeneratedDatabase {
+   }
+ 
+   @override
+-  int get schemaVersion => 4;
++  int get schemaVersion => 5;
+ 
+   @override
+   Iterable<TableInfo<Table, Object?>> get allTables => const [];
+@@ -55,9 +55,10 @@ class AppDatabase extends GeneratedDatabase {
+         'CREATE INDEX progress_scope_time ON playback_progress(scope, updated_at_ms DESC)',
+       );
+       await _createDownloads();
++      await _createLocalBlacklist();
+     },
+     onUpgrade: (migrator, from, to) async {
+-      if (from < 1 || from > 3 || to != 4) {
++      if (from < 1 || from > 4 || to != 5) {
+         throw StateError('Unsupported database migration $from → $to');
+       }
+       if (from == 1) {
+@@ -66,12 +67,23 @@ class AppDatabase extends GeneratedDatabase {
+         );
+       }
+       if (from <= 2) await _createDownloads();
+-      await customStatement(
+-        'ALTER TABLE playback_progress ADD COLUMN course_episode_id TEXT',
+-      );
++      if (from <= 3) {
++        await customStatement(
++          'ALTER TABLE playback_progress ADD COLUMN course_episode_id TEXT',
++        );
++      }
++      if (from <= 4) await _createLocalBlacklist();
+     },
+   );
+ 
++  Future<void> _createLocalBlacklist() async {
++    await customStatement('''CREATE TABLE IF NOT EXISTS local_blacklist (
++      uid TEXT NOT NULL PRIMARY KEY,
++      name TEXT NOT NULL DEFAULT '',
++      added_at_ms INTEGER NOT NULL
++    )''');
++  }
++
+   Future<void> _createDownloads() async {
+     await customStatement('''CREATE TABLE download_tasks (
+       id TEXT NOT NULL PRIMARY KEY,
+diff --git a/lib/domain/app_update_repository.dart b/lib/domain/app_update_repository.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..9caa53a599f261fe82a46cb410c5c4f193d90064
+--- /dev/null
++++ b/lib/domain/app_update_repository.dart
+@@ -0,0 +1,19 @@
++/// GitHub `owner/repo` whose releases are checked by the app updater.
++///
++/// The official build defaults to the upstream repository. Custom builds can
++/// pass `--dart-define=BILISAIL_UPDATE_REPOSITORY=owner/repo` at build time so
++/// update notices point at their own releases instead of the official app.
++const _officialAppUpdateRepository = 'CKopoer/BiliSail';
++const _configuredAppUpdateRepository = String.fromEnvironment(
++  'BILISAIL_UPDATE_REPOSITORY',
++);
++
++final String appUpdateRepositoryPath = _configuredAppUpdateRepository.isEmpty
++    ? _officialAppUpdateRepository
++    : _configuredAppUpdateRepository;
++
++bool isAppUpdateRepositoryPath(String value) =>
++    RegExp(r'^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$').hasMatch(value) &&
++    !value.contains('/..') &&
++    !value.startsWith('.') &&
++    !value.endsWith('.');
+diff --git a/lib/domain/recommendation_settings.dart b/lib/domain/recommendation_settings.dart
+index 62d64506655f26682242dd21e184893acf6bdead..bc8bb0da310b0838cd5101b863c156249b328717 100644
+--- a/lib/domain/recommendation_settings.dart
++++ b/lib/domain/recommendation_settings.dart
+@@ -1,3 +1,4 @@
++import 'user.dart';
+ import 'video.dart';
+ import 'recommendation_source.dart';
+ export 'recommendation_source.dart';
+@@ -234,32 +235,86 @@ final class RecommendationSettings {
+ /// Compiled once per preference change; callers filter incoming pages, never
+ /// scroll frames. Literal terms avoid unbounded user-defined regex execution.
+ final class RecommendationFilter {
+-  RecommendationFilter(this.settings)
+-    : _titles = _lowercase(settings.titleKeywords),
+-      _uploaders = _lowercase(settings.uploaderKeywords),
+-      _categories = _lowercase(settings.categoryKeywords);
++  RecommendationFilter(
++    this.settings, {
++    Set<UserId> blockedUids = const {},
++    Set<String> hiddenVideoIds = const {},
++    Set<String> blockedChannelIds = const {},
++  }) : blockedUids = Set.unmodifiable(blockedUids),
++       hiddenVideoIds = Set.unmodifiable(hiddenVideoIds),
++       blockedChannelIds = Set.unmodifiable(blockedChannelIds),
++       _titles = _lowercase(settings.titleKeywords),
++       _uploaders = _lowercase(settings.uploaderKeywords),
++       _categories = _lowercase(settings.categoryKeywords);
+ 
+   final RecommendationSettings settings;
++
++  /// Locally blocked uploaders. They are hidden regardless of the followed
++  /// exemption and related-video opt-out.
++  final Set<UserId> blockedUids;
++
++  /// Videos the user marked as not wanted on this device. They stay hidden in
++  /// every filtered recommendation surface, independent of server feedback.
++  final Set<String> hiddenVideoIds;
++
++  /// Bilibili channel/topic ids blocked on this device. App feed cards carry
++  /// the channel id in `RecommendationCard.appReportFields['tid']`; Web and
++  /// desktop cards use the matching video tag ids populated by tag lookup.
++  /// Both are matched exactly, never against the partition name.
++  final Set<String> blockedChannelIds;
+   final List<String> _titles, _uploaders, _categories;
+ 
+   static List<String> _lowercase(List<String> words) =>
+       words.map((word) => word.toLowerCase()).toList();
+ 
++  /// Changes whenever the effective rules change, including the local
++  /// blacklist and hidden videos. Feed indexes compare this instead of settings
++  /// alone.
++  Object get key => (
++    settings.filterKey,
++    blockedUids.length,
++    Object.hashAllUnordered(blockedUids),
++    hiddenVideoIds.length,
++    Object.hashAllUnordered(hiddenVideoIds),
++    blockedChannelIds.length,
++    Object.hashAllUnordered(blockedChannelIds),
++  );
++
+   bool enabledFor(RecommendationSurface surface) =>
++      blockedUids.isNotEmpty ||
++      hiddenVideoIds.isNotEmpty ||
++      blockedChannelIds.isNotEmpty ||
+       (surface != RecommendationSurface.related || settings.filterRelated) &&
+-      (_titles.isNotEmpty ||
+-          _uploaders.isNotEmpty ||
+-          _categories.isNotEmpty ||
+-          settings.minimumLikeRatio > 0 ||
+-          settings.minimumPlayCount > 0 ||
+-          surface != RecommendationSurface.discovery &&
+-              settings.minimumDurationSeconds > 0);
++          (_titles.isNotEmpty ||
++              _uploaders.isNotEmpty ||
++              _categories.isNotEmpty ||
++              settings.minimumLikeRatio > 0 ||
++              settings.minimumPlayCount > 0 ||
++              surface != RecommendationSurface.discovery &&
++                  settings.minimumDurationSeconds > 0);
+ 
+   bool allows(
+     VideoSummary video,
+     RecommendationSurface surface, {
+     String? fallbackCategoryName,
+   }) {
++    if (hiddenVideoIds.contains(video.id.value)) return false;
++    final authorId = video.authorId;
++    if (authorId != null && blockedUids.contains(authorId)) return false;
++    final card = video.recommendationCard;
++    if (blockedChannelIds.isNotEmpty &&
++        card != null &&
++        card.source == RecommendationSource.app) {
++      final channelId = card.appReportFields['tid']?.trim();
++      if (channelId != null && blockedChannelIds.contains(channelId)) {
++        return false;
++      }
++    }
++    if (blockedChannelIds.isNotEmpty &&
++        video.tagIds.isNotEmpty &&
++        video.tagIds.any(blockedChannelIds.contains)) {
++      return false;
++    }
+     if (!enabledFor(surface)) return true;
+     if (surface == RecommendationSurface.recommended &&
+         settings.exemptFollowed &&
+diff --git a/lib/domain/video.dart b/lib/domain/video.dart
+index ff52b45185702849d61b1bb9a3b853761b6ab03b..475fc4eb61a248f8153e7ea26be4c5faa73608eb 100644
+--- a/lib/domain/video.dart
++++ b/lib/domain/video.dart
+@@ -47,6 +47,7 @@ final class VideoSummary {
+     this.previewCid,
+     this.partCount,
+     this.access = const VideoAccess(),
++    this.tagIds = const {},
+   });
+ 
+   final VideoId id;
+@@ -74,6 +75,37 @@ final class VideoSummary {
+   final String? previewCid;
+   final int? partCount;
+   final VideoAccess access;
++
++  /// Bilibili video tag ids, populated for Web/desktop recommendation lists
++  /// when a local channel/tag block is active.
++  final Set<String> tagIds;
++
++  VideoSummary withTagIds(Set<String> tags) => VideoSummary(
++    id: id,
++    aid: aid,
++    title: title,
++    coverUrl: coverUrl,
++    author: author,
++    duration: duration,
++    cover43Url: cover43Url,
++    playCount: playCount,
++    likeCount: likeCount,
++    categoryName: categoryName,
++    isFollowed: isFollowed,
++    danmakuCount: danmakuCount,
++    publishedAt: publishedAt,
++    authorAvatarUrl: authorAvatarUrl,
++    authorId: authorId,
++    recommendationReason: recommendationReason,
++    recommendationFeedback: recommendationFeedback,
++    recommendationCard: recommendationCard,
++    recommendationTarget: recommendationTarget,
++    recommendationPlayback: recommendationPlayback,
++    previewCid: previewCid,
++    partCount: partCount,
++    access: access,
++    tagIds: Set.unmodifiable(tags),
++  );
+ }
+ 
+ enum RecommendationTargetKind {
+diff --git a/lib/domain/video_tag.dart b/lib/domain/video_tag.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..a31ce39bbe057dee37c9a7c17a46800513393576
+--- /dev/null
++++ b/lib/domain/video_tag.dart
+@@ -0,0 +1,21 @@
++import 'request_cancellation.dart';
++import 'video.dart';
++
++/// One Bilibili video tag, which may represent a channel, a topic, or an
++/// ordinary tag. `type` is kept for display and selection; BGM tags are not
++/// returned by the lookup implementation.
++final class VideoTag {
++  const VideoTag({required this.id, required this.name, this.type = ''});
++
++  final String id;
++  final String name;
++  final String type;
++}
++
++/// Optional capability used by the desktop/Web recommendation channel filter.
++abstract interface class VideoTagLookup {
++  Future<List<VideoTag>> loadTagDetails(
++    VideoId id, {
++    required RequestCancellation cancellation,
++  });
++}
+diff --git a/lib/features/comments/application/comments_controller.dart b/lib/features/comments/application/comments_controller.dart
+index 013f39082a5acd7c7f9e69549875958764c6b134..0abc845f257d6aad8eb1e1ea41d3c535fab8adbe 100644
+--- a/lib/features/comments/application/comments_controller.dart
++++ b/lib/features/comments/application/comments_controller.dart
+@@ -8,6 +8,7 @@ import '../../../domain/content_link.dart';
+ import '../../../domain/request_cancellation.dart';
+ import '../../../domain/user.dart';
+ import '../../auth/application/auth_controller.dart';
++import '../../local_blacklist/application/local_blacklist_controller.dart';
+ import '../domain/comments_repository.dart';
+ import '../domain/comment_composer.dart';
+ 
+@@ -202,9 +203,11 @@ class CommentsController extends Notifier<CommentsState> {
+   RequestCancellation _emotes = RequestCancellation();
+   int _emoteGeneration = 0;
+   int _generation = 0, _replyGeneration = 0;
++  Set<UserId> _blockedUids = const {};
+   @override
+   CommentsState build() {
+     final auth = ref.watch(authControllerProvider);
++    _blockedUids = ref.watch(localBlacklistUidsProvider);
+     _cancel();
+     final generation = ++_generation;
+     ++_replyGeneration;
+@@ -257,6 +260,45 @@ class CommentsController extends Notifier<CommentsState> {
+     }.values.take(500),
+   );
+ 
++  bool _isBlocked(CommentEntry entry) {
++    final authorId = entry.authorId;
++    return authorId != null && _blockedUids.contains(authorId);
++  }
++
++  CommentEntry _filterEntry(CommentEntry entry) {
++    if (entry.replies.isEmpty) return entry;
++    final filtered = <CommentEntry>[];
++    var changed = false;
++    for (final reply in entry.replies) {
++      if (_isBlocked(reply)) {
++        changed = true;
++        continue;
++      }
++      final next = _filterEntry(reply);
++      if (!identical(next, reply)) changed = true;
++      filtered.add(next);
++    }
++    return changed ? entry.withReplies(List.unmodifiable(filtered)) : entry;
++  }
++
++  /// Removes locally blacklisted authors from loaded threads. Reply previews
++  /// inside visible roots are filtered too; server counts stay untouched.
++  List<CommentEntry> _filterEntries(List<CommentEntry> entries) {
++    if (_blockedUids.isEmpty) return entries;
++    final filtered = <CommentEntry>[];
++    var changed = false;
++    for (final entry in entries) {
++      if (_isBlocked(entry)) {
++        changed = true;
++        continue;
++      }
++      final next = _filterEntry(entry);
++      if (!identical(next, entry)) changed = true;
++      filtered.add(next);
++    }
++    return changed ? List.unmodifiable(filtered) : entries;
++  }
++
+   static CommentEntry _updateEntry(
+     CommentEntry entry,
+     String id,
+@@ -308,7 +350,9 @@ class CommentsController extends Notifier<CommentsState> {
+     final generation = ++_generation;
+     final r = _repository, selected = sort ?? state.sort;
+     final scope = r.accountScope, epoch = r.sessionEpoch;
+-    final page = reset ? 1 : state.page + 1;
++    final baseItems = reset ? <CommentEntry>[] : state.items;
++    final previousCount = baseItems.length;
++    final baseCursor = reset ? null : state.nextCursor;
+     state = state.copy(
+       sort: selected,
+       loading: true,
+@@ -326,16 +370,32 @@ class CommentsController extends Notifier<CommentsState> {
+       replyLoadFailed: reset ? false : null,
+     );
+     try {
+-      final p = await r.load(
+-        oid,
+-        page,
+-        selected,
+-        _read,
+-        cursor: reset ? null : state.nextCursor,
+-      );
+-      if (!_current(generation, scope, epoch)) return;
+-      final previousCount = reset ? 0 : state.items.length;
+-      final items = _merge(reset ? [] : state.items, p.items);
++      var page = reset ? 1 : state.page + 1;
++      var cursor = baseCursor;
++      var items = baseItems;
++      CommentPage p;
++      var attempts = 0;
++      // A whole server page may be hidden by the local blacklist. Keep reading
++      // a bounded number of pages so one hidden page does not end paging.
++      while (true) {
++        p = await r.load(oid, page, selected, _read, cursor: cursor);
++        if (!_current(generation, scope, epoch)) return;
++        items = _filterEntries(_merge(items, p.items));
++        attempts++;
++        final hadBlocked = p.items.any(_isBlocked);
++        if (!p.hasMore ||
++            items.length > previousCount ||
++            !hadBlocked ||
++            attempts >= 5) {
++          break;
++        }
++        if (type == CommentTargetType.video) {
++          final nextCursor = p.nextCursor;
++          if (nextCursor == null || nextCursor == cursor) break;
++          cursor = nextCursor;
++        }
++        page++;
++      }
+       state = state.copy(
+         items: items,
+         page: page,
+@@ -394,20 +454,33 @@ class CommentsController extends Notifier<CommentsState> {
+       final selected = result.page.items.where(
+         (entry) => entry.id == location.focusId,
+       );
++      final blockedRoot = _isBlocked(result.root);
+       state = state.copy(
+-        openRoot: result.root,
++        openRoot: blockedRoot ? null : result.root,
+         upperId: result.page.upperId,
+         loading: false,
+         focusedCommentId: location.focusId,
+-        replyItems: List.unmodifiable([
+-          ...selected,
+-          ...result.page.items.where((entry) => entry.id != location.focusId),
+-        ]),
++        replyItems: blockedRoot
++            ? const []
++            : _filterEntries(
++                List.unmodifiable([
++                  ...selected,
++                  ...result.page.items.where(
++                    (entry) => entry.id != location.focusId,
++                  ),
++                ]),
++              ),
+         replyPage: result.pageNumber,
+-        replyHasMore: result.page.hasMore,
++        replyHasMore: blockedRoot ? false : result.page.hasMore,
+         replyLoadFailed: false,
+       );
+-      if (result.pageNumber == 0) await loadReplies();
++      if (blockedRoot) {
++        // The located thread belongs to a locally blocked author; fall back to
++        // the normal (filtered) comment list instead of showing their comment.
++        await load(refresh: true);
++      } else if (result.pageNumber == 0) {
++        await loadReplies();
++      }
+     } catch (error) {
+       if (_current(generation, scope, epoch) &&
+           replyGeneration == _replyGeneration) {
+@@ -484,31 +557,46 @@ class CommentsController extends Notifier<CommentsState> {
+     _replies = RequestCancellation();
+     final generation = _generation, replyGeneration = ++_replyGeneration;
+     final r = _repository, scope = r.accountScope, epoch = r.sessionEpoch;
+-    final page = state.replyPage + 1;
++    var page = state.replyPage + 1;
++    var replyCursor = state.replyCursor;
++    final previousCount = state.replyItems.length;
+     state = state.copy(replyLoading: true, replyLoadFailed: false);
+     try {
+-      final p = await r.replies(
+-        oid,
+-        root,
+-        page,
+-        _replies,
+-        sort: state.replySort,
+-        cursor: state.replyCursor,
+-      );
+-      if (!_current(generation, scope, epoch) ||
+-          replyGeneration != _replyGeneration) {
+-        return;
++      var items = state.replyItems;
++      CommentPage p;
++      var attempts = 0;
++      while (true) {
++        p = await r.replies(
++          oid,
++          root,
++          page,
++          _replies,
++          sort: state.replySort,
++          cursor: replyCursor,
++        );
++        if (!_current(generation, scope, epoch) ||
++            replyGeneration != _replyGeneration) {
++          return;
++        }
++        items = _filterEntries(_merge(items, p.items));
++        attempts++;
++        final hadBlocked = p.items.any(_isBlocked);
++        if (!p.hasMore ||
++            items.length > previousCount ||
++            !hadBlocked ||
++            attempts >= 5) {
++          break;
++        }
++        page++;
++        replyCursor = p.nextCursor;
+       }
+-      final items = _merge(state.replyItems, p.items);
+       state = state.copy(
+         replyItems: items,
+         upperId: p.upperId,
+         replyPage: page,
+         replyCursor: p.nextCursor,
+         replyHasMore:
+-            p.hasMore &&
+-            items.length > state.replyItems.length &&
+-            items.length < 500,
++            p.hasMore && items.length > previousCount && items.length < 500,
+         replyLoading: false,
+       );
+     } catch (e) {
+@@ -803,14 +891,17 @@ class CommentsController extends Notifier<CommentsState> {
+         : '$label已提交，请刷新确认显示状态';
+     if (rootId == null) {
+       state = state.copy(
+-        items: _merge([entry], state.items),
++        items: _filterEntries(_merge([entry], state.items)),
+         totalCount: (state.totalCount ?? state.items.length) + 1,
+         clearTarget: true,
+         message: notice,
+       );
+     } else {
+       CommentEntry update(CommentEntry c) => c.id == rootId
+-          ? c.withReplies(_merge(c.replies, [entry]), count: c.replyCount + 1)
++          ? c.withReplies(
++              _filterEntries(_merge(c.replies, [entry])),
++              count: c.replyCount + 1,
++            )
+           : c;
+       // In forward order, unread pages still precede the new reply.
+       final waitForPage =
+@@ -821,8 +912,8 @@ class CommentsController extends Notifier<CommentsState> {
+         replyItems: state.openRoot?.id != rootId || waitForPage
+             ? null
+             : state.replySort == CommentSort.latest
+-            ? _merge([entry], state.replyItems)
+-            : _merge(state.replyItems, [entry]),
++            ? _filterEntries(_merge([entry], state.replyItems))
++            : _filterEntries(_merge(state.replyItems, [entry])),
+         clearTarget: true,
+         message: notice,
+       );
+diff --git a/lib/features/feed/application/dynamic_updates_controller.dart b/lib/features/feed/application/dynamic_updates_controller.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..b9d07ebf068a1bc357eb9861741282c14276b16c
+--- /dev/null
++++ b/lib/features/feed/application/dynamic_updates_controller.dart
+@@ -0,0 +1,144 @@
++import 'dart:async';
++
++import 'package:flutter_riverpod/flutter_riverpod.dart';
++
++import '../../../domain/app_failure.dart';
++import '../../../domain/request_cancellation.dart';
++import '../domain/dynamic_author.dart';
++
++/// Provided by the app composition root. A null implementation means the
++/// dynamic-update badge is unavailable (for example in minimal test trees).
++final dynamicUpdatesRepositoryProvider =
++    Provider<HomeDynamicUpdateRepository?>((ref) => null);
++
++final dynamicUpdatesProvider =
++    NotifierProvider.autoDispose<
++      DynamicUpdatesController,
++      DynamicUpdatesState
++    >(DynamicUpdatesController.new);
++
++/// How many new followed-user dynamics should currently be shown as unread.
++///
++/// The server counter is relative to the last loaded feed (calling `/feed/all`
++/// clears it), so the controller remembers how many were already shown and
++/// reports only the delta since then.
++final class DynamicUpdatesState {
++  const DynamicUpdatesState({this.count = 0});
++
++  final int count;
++
++  bool get hasUpdates => count > 0;
++}
++
++final class DynamicUpdatesController extends Notifier<DynamicUpdatesState> {
++  static const pollInterval = Duration(seconds: 60);
++
++  Timer? _timer;
++  RequestCancellation? _cancellation;
++  int _generation = 0;
++  int _lastServerCount = 0;
++  int _dismissed = 0;
++  bool _hasPolled = false;
++  bool _dismissNext = false;
++  String? _scope;
++
++  @override
++  DynamicUpdatesState build() {
++    _timer?.cancel();
++    _cancellation?.cancel();
++    ++_generation;
++    ref.onDispose(() {
++      ++_generation;
++      _timer?.cancel();
++      _cancellation?.cancel();
++    });
++    final repository = ref.watch(dynamicUpdatesRepositoryProvider);
++    _resetTracking();
++    if (repository == null) return const DynamicUpdatesState();
++    _scope = repository.accountScope;
++    _timer = Timer.periodic(pollInterval, (_) => unawaited(check()));
++    // The first check is intentionally delayed one microtask so listeners can
++    // subscribe before a synchronous test fake returns.
++    Future<void>.microtask(() {
++      if (ref.mounted) unawaited(check());
++    });
++    return const DynamicUpdatesState();
++  }
++
++  void _resetTracking() {
++    _lastServerCount = 0;
++    _dismissed = 0;
++    _hasPolled = false;
++    _dismissNext = false;
++    _scope = null;
++  }
++
++  void _publish() {
++    final visible = _lastServerCount - _dismissed;
++    state = DynamicUpdatesState(count: visible > 0 ? visible : 0);
++  }
++
++  /// Checks the server for new dynamics without loading the feed.
++  Future<void> check() async {
++    if (!ref.mounted) return;
++    final repository = ref.read(dynamicUpdatesRepositoryProvider);
++    if (repository == null) return;
++    final scope = repository.accountScope;
++    if (!scope.startsWith('user:')) {
++      _cancellation?.cancel();
++      _generation++;
++      if (_scope != null || state.count != 0) {
++        _resetTracking();
++        state = const DynamicUpdatesState();
++      }
++      return;
++    }
++    if (_scope != scope) {
++      _resetTracking();
++      _scope = scope;
++      state = const DynamicUpdatesState();
++    }
++    final generation = ++_generation;
++    _cancellation?.cancel();
++    final cancellation = _cancellation = RequestCancellation();
++    bool current() =>
++        ref.mounted &&
++        generation == _generation &&
++        !cancellation.isCancelled &&
++        repository.accountScope == scope;
++    try {
++      final count = await repository.loadDynamicUpdateCount(
++        cancellation: cancellation,
++      );
++      if (!current()) return;
++      if (count < _lastServerCount) {
++        // `/feed/all` (or another client) reset the server baseline.
++        _dismissed = 0;
++      }
++      _lastServerCount = count;
++      if (!_hasPolled) {
++        _hasPolled = true;
++        if (_dismissNext) {
++          _dismissed = count;
++          _dismissNext = false;
++        }
++      }
++      _publish();
++    } on AppFailure catch (failure) {
++      if (failure.kind == AppFailureKind.cancelled) return;
++    } catch (_) {
++      // A badge check is best-effort; keep the last visible count on network
++      // or protocol failures instead of showing an error over the feed.
++    }
++  }
++
++  /// The user has seen the current new dynamics (a successful feed refresh or
++  /// an explicit refresh action). Hide the badge until more updates arrive.
++  void markViewed() {
++    if (!_hasPolled) {
++      _dismissNext = true;
++    }
++    _dismissed = _lastServerCount;
++    _publish();
++  }
++}
+diff --git a/lib/features/feed/application/feed_controller.dart b/lib/features/feed/application/feed_controller.dart
+index a58f909eb5cabb338a0db3eda78477a5d8181c3e..809c895df6bf96403b96eec035e7ed3ba89a1ee3 100644
+--- a/lib/features/feed/application/feed_controller.dart
++++ b/lib/features/feed/application/feed_controller.dart
+@@ -8,6 +8,8 @@ import '../../../domain/request_cancellation.dart';
+ import '../../../domain/video.dart';
+ import '../../../domain/recommendation_settings.dart';
+ import '../../../shared/application/recommendation_filter_provider.dart';
++import '../../../shared/application/video_tag_lookup_provider.dart';
++import '../../local_blacklist/application/local_blocked_channels_controller.dart';
+ import '../../video/domain/video_actions_repository.dart';
+ import '../domain/feed_repository.dart';
+ import '../domain/home_channel.dart';
+@@ -140,6 +142,8 @@ final class FeedController extends Notifier<FeedState> {
+   final _rejectWrites = <VideoId, RequestCancellation>{};
+   // Undo uses the exact context that was accepted, even after a refresh.
+   final _rejected = <VideoId, RecommendationFeedback>{};
++  // Content tags are account-independent and safe to reuse for this controller.
++  final _tagIdsByVideo = <String, Set<String>>{};
+   late RecommendationQueryKey _recommendationKey;
+   String _appRecommendationCursor = '0';
+   AppRecommendationRequest? _failedAppRefresh;
+@@ -270,6 +274,11 @@ final class FeedController extends Notifier<FeedState> {
+       recommendationFilterProvider,
+       (_, filter) => _applyPreferences(filter),
+     );
++    ref.listen(localBlockedChannelIdsProvider, (previous, next) {
++      if (previous != null && previous.isEmpty && next.isNotEmpty) {
++        _activateLocalTagFilter();
++      }
++    });
+     ref.onDispose(() {
+       _generation++;
+       _cancellation?.cancel();
+@@ -294,6 +303,13 @@ final class FeedController extends Notifier<FeedState> {
+     return const FeedState();
+   }
+ 
++  void _activateLocalTagFilter() {
++    if (!ref.mounted || state.channel != HomeChannel.recommended) return;
++    if (_recommendationKey.source == RecommendationSource.app) return;
++    if (ref.read(videoTagLookupProvider) == null) return;
++    unawaited(refresh());
++  }
++
+   void _resetPopularAll() {
+     // The channel snapshot tracks the last visited section, which can be a
+     // different list from the one affected by this setting.
+@@ -800,8 +816,10 @@ final class FeedController extends Notifier<FeedState> {
+       if (repository is! DesktopRecommendationFeedRepository) {
+         throw const AppFailure(AppFailureKind.protocol, '当前推荐服务暂不支持桌面端来源');
+       }
+-      return (repository as DesktopRecommendationFeedRepository)
++      final result = (repository as DesktopRecommendationFeedRepository)
+           .loadDesktopRecommendations(page: page, cancellation: cancellation);
++      if (!_shouldEnrichRecommendationTags()) return result;
++      return _enrichRecommendationTags(await result, cancellation);
+     }
+     if (recommended && _recommendationKey.source == RecommendationSource.app) {
+       if (repository is! AppRecommendationFeedRepository) {
+@@ -874,12 +892,79 @@ final class FeedController extends Notifier<FeedState> {
+         cancellation: cancellation,
+       );
+     }
+-    return state.popular
+-        ? repository.loadPopular(page: page, cancellation: cancellation)
+-        : repository.loadFeed(
+-            page: page,
+-            categoryId: state.categoryId,
++    if (state.popular) {
++      return repository.loadPopular(page: page, cancellation: cancellation);
++    }
++    final result = repository.loadFeed(
++      page: page,
++      categoryId: state.categoryId,
++      cancellation: cancellation,
++    );
++    if (recommended &&
++        _recommendationKey.source == RecommendationSource.web &&
++        _shouldEnrichRecommendationTags()) {
++      return _enrichRecommendationTags(await result, cancellation);
++    }
++    return result;
++  }
++
++  bool _shouldEnrichRecommendationTags() =>
++      ref.read(localBlockedChannelIdsProvider).isNotEmpty &&
++      ref.read(videoTagLookupProvider) != null;
++
++  /// Web/desktop recommendation cards do not carry an App channel id. Once a
++  /// local channel/topic block exists, resolve each card's Bilibili tag ids so
++  /// the synchronous recommendation filter can match them.
++  Future<PageResult<VideoSummary>> _enrichRecommendationTags(
++    PageResult<VideoSummary> page,
++    RequestCancellation cancellation,
++  ) async {
++    if (page.items.isEmpty) return page;
++    if (ref.read(localBlockedChannelIdsProvider).isEmpty) return page;
++    final lookup = ref.read(videoTagLookupProvider);
++    if (lookup == null) return page;
++    final queue = <VideoSummary>[];
++    final queued = <String>{};
++    for (final video in page.items) {
++      final id = video.id.value;
++      if (!video.id.isValid || _tagIdsByVideo.containsKey(id)) continue;
++      if (queued.add(id)) queue.add(video);
++    }
++    Future<void> worker() async {
++      while (queue.isNotEmpty) {
++        if (cancellation.isCancelled || !ref.mounted) return;
++        final video = queue.removeLast();
++        try {
++          final tags = await lookup.loadTagDetails(
++            video.id,
+             cancellation: cancellation,
+           );
++          if (!ref.mounted) return;
++          _tagIdsByVideo[video.id.value] = Set.unmodifiable(
++            tags.map((tag) => tag.id),
++          );
++        } on AppFailure catch (failure) {
++          if (failure.kind == AppFailureKind.cancelled) return;
++        } catch (_) {
++          // Keep an unreadable card visible rather than guessing its tags.
++        }
++      }
++    }
++
++    await Future.wait([for (var index = 0; index < 4; index++) worker()]);
++    if (!ref.mounted || cancellation.isCancelled) {
++      throw const AppFailure(AppFailureKind.cancelled, '请求已取消');
++    }
++    return PageResult(
++      items: [
++        for (final video in page.items)
++          if (_tagIdsByVideo[video.id.value] case final tags?)
++            video.withTagIds(tags)
++          else
++            video,
++      ],
++      hasMore: page.hasMore,
++      nextCursor: page.nextCursor,
++    );
+   }
+ }
+diff --git a/lib/features/feed/application/filtered_feed_index.dart b/lib/features/feed/application/filtered_feed_index.dart
+index 64fe9390f9820c3a36ad99058e5439f481adedb4..646799e8a005a69a5416e0da95c96873b6eb6545 100644
+--- a/lib/features/feed/application/filtered_feed_index.dart
++++ b/lib/features/feed/application/filtered_feed_index.dart
+@@ -19,7 +19,7 @@ final class FilteredFeedIndex {
+   List<VideoSummary> get items => _visible?.items ?? _raw.items;
+ 
+   void configure(RecommendationFilter filter) {
+-    if (filter.settings.filterKey == _filter.settings.filterKey) return;
++    if (filter.key == _filter.key) return;
+     _filter = filter;
+     _visible = filter.enabledFor(surface)
+         ? (FeedItemIndex()..merge(_raw.items.where(_allows).toList()))
+diff --git a/lib/features/feed/application/home_controller.dart b/lib/features/feed/application/home_controller.dart
+index c0acac4780ec5cedee4decab3d08d21b93a7c9a5..eca8d938fa2e4c4fad151d1825a37a664db498a3 100644
+--- a/lib/features/feed/application/home_controller.dart
++++ b/lib/features/feed/application/home_controller.dart
+@@ -14,6 +14,7 @@ import '../domain/home_repository.dart';
+ import '../domain/pgc_filter.dart';
+ import 'watch_later_removal_controller.dart';
+ import 'home_repository_provider.dart';
++import 'dynamic_updates_controller.dart';
+ export 'home_repository_provider.dart';
+ 
+ final homeControllerProvider = NotifierProvider.autoDispose
+@@ -409,6 +410,9 @@ final class HomeController extends Notifier<HomeState> {
+         limitReached: limitReached,
+         unsubscribing: _pending,
+       );
++      if (_isDynamic && authorId == null && ref.exists(dynamicUpdatesProvider)) {
++        ref.read(dynamicUpdatesProvider.notifier).markViewed();
++      }
+     } catch (error, stack) {
+       if (!_isCurrent(generation, cancellation, repository)) return;
+       if (retain) {
+diff --git a/lib/features/feed/data/api_home_repository.dart b/lib/features/feed/data/api_home_repository.dart
+index 49465a3708ca5774baead76722d8cd0fb038afe8..23b86ee57696efaaf52fa02c8d81c9e2d9df6aad 100644
+--- a/lib/features/feed/data/api_home_repository.dart
++++ b/lib/features/feed/data/api_home_repository.dart
+@@ -21,6 +21,7 @@ final class ApiHomeRepository
+         HomeRepository,
+         HomePgcRepository,
+         HomeDynamicRepository,
++        HomeDynamicUpdateRepository,
+         HomeSubscriptionRepository,
+         HomeFavoriteRepository,
+         HomeFavoriteContentRepository,
+@@ -171,6 +172,21 @@ final class ApiHomeRepository
+     );
+   }, cancellation: cancellation);
+ 
++  @override
++  Future<int> loadDynamicUpdateCount({
++    required RequestCancellation cancellation,
++  }) => requests.run((context) async {
++    final scope = accountScope;
++    if (!scope.startsWith('user:')) {
++      throw const AppFailure(AppFailureKind.authentication, '请先登录');
++    }
++    final count = await client.dynamicUpdateCount(context: context);
++    if (scope != accountScope) {
++      throw const AppFailure(AppFailureKind.cancelled, '请求已取消');
++    }
++    return count;
++  }, cancellation: cancellation);
++
+   @override
+   Future<HomePage> loadAuthorFeed(
+     HomeQuery query,
+diff --git a/lib/features/feed/domain/dynamic_author.dart b/lib/features/feed/domain/dynamic_author.dart
+index db8365e32f635f6e91c7f6b3db0a7d6a2b6c63a9..53ba48a3ee75271d0a33cc6379f586e5a3731a08 100644
+--- a/lib/features/feed/domain/dynamic_author.dart
++++ b/lib/features/feed/domain/dynamic_author.dart
+@@ -46,3 +46,13 @@ abstract interface class HomeDynamicRepository {
+     required RequestCancellation cancellation,
+   });
+ }
++
++/// Optional capability: checks how many followed-user dynamics are newer than
++/// the server's update baseline without loading or consuming the feed.
++abstract interface class HomeDynamicUpdateRepository {
++  String get accountScope;
++
++  Future<int> loadDynamicUpdateCount({
++    required RequestCancellation cancellation,
++  });
++}
+diff --git a/lib/features/feed/presentation/feed_screen.dart b/lib/features/feed/presentation/feed_screen.dart
+index 84f0a20033208982d59721c28ef575048c405b82..f187ce8d166a17d2f0d6b56887b6e9e04d3485fe 100644
+--- a/lib/features/feed/presentation/feed_screen.dart
++++ b/lib/features/feed/presentation/feed_screen.dart
+@@ -2,8 +2,12 @@ import 'package:material_ui/material_ui.dart';
+ import 'package:flutter_riverpod/flutter_riverpod.dart';
+ 
+ import '../../../domain/app_failure.dart';
++import '../../../domain/user.dart';
+ import '../../../domain/video.dart';
+ import '../../../domain/recommendation_source.dart';
++import '../../local_blacklist/application/local_blacklist_controller.dart';
++import '../../local_blacklist/application/local_hidden_videos_controller.dart';
++import '../../local_blacklist/application/local_blocked_channels_controller.dart';
+ import '../../../shared/ui/app_dialog.dart';
+ import '../../../shared/ui/app_notice.dart';
+ import '../../../shared/ui/app_refresh_indicator.dart';
+@@ -17,7 +21,6 @@ import '../../../shared/ui/state_view.dart';
+ import '../../../shared/ui/retained_tab_view.dart';
+ import '../../../shared/ui/content_section_tabs.dart';
+ import '../../../shared/ui/dynamic_compose_dialog.dart';
+-import '../../../shared/ui/video_card_feedback.dart';
+ import '../application/dynamic_authors_controller.dart';
+ import '../application/home_controller.dart';
+ import '../application/feed_controller.dart';
+@@ -404,63 +407,226 @@ final class _HomeChannelPageState extends ConsumerState<_HomeChannelPage> {
+     VideoSummary video,
+     RecommendationFeedbackTarget target,
+   ) async {
+-    if (!widget.isSignedIn) {
+-      showAppNotice(context, '请先登录后再反馈推荐');
+-      return;
+-    }
+     final controller = ref.read(feedControllerProvider.notifier);
+     final query = ref.read(recommendationQueryKeyProvider);
+     bool current() =>
+         mounted &&
+         widget.active &&
+-        widget.isSignedIn &&
+         widget.channel == HomeChannel.recommended &&
+         WorkspaceActivity.isActive(context) &&
+         query == ref.read(recommendationQueryKeyProvider);
+     try {
+       RecommendationFeedbackReason? reason;
+       final feedback = video.recommendationFeedback;
+-      if (feedback != null &&
++      var submitToServer = widget.isSignedIn && feedback != null;
++      if (submitToServer &&
+           feedback.source == RecommendationSource.app &&
+           target == RecommendationFeedbackTarget.content) {
+         final reasons = feedback.reasons;
+         if (reasons.isEmpty) {
+-          if (mounted) showAppNotice(context, '此推荐暂未提供可用的反馈原因');
+-          return;
++          // Reasons come from the server. Local hiding must still work when
++          // the App feed does not provide any feedback options.
++          submitToServer = false;
++        } else {
++          reason = await showAppDialog<RecommendationFeedbackReason>(
++            context: context,
++            builder: (context) => SimpleDialog(
++              title: const Text('不感兴趣'),
++              children: [
++                for (final item in reasons)
++                  SimpleDialogOption(
++                    onPressed: () => Navigator.of(context).pop(item),
++                    child: Text(item.name),
++                  ),
++              ],
++            ),
++          );
++          if (reason == null || !current()) return;
+         }
+-        reason = await showAppDialog<RecommendationFeedbackReason>(
+-          context: context,
+-          builder: (context) => SimpleDialog(
+-            title: const Text('不感兴趣'),
+-            children: [
+-              for (final item in reasons)
+-                SimpleDialogOption(
+-                  onPressed: () => Navigator.of(context).pop(item),
+-                  child: Text(item.name),
+-                ),
+-            ],
+-          ),
+-        );
+-        if (reason == null || !current()) return;
+       }
++      final effectiveTarget = reason?.target ?? target;
++      // Start the Bilibili write before the local filter removes the card, so
++      // the controller still sees it as part of the current recommendation page.
++      final feedbackFuture = submitToServer
++          ? _submitServerFeedback(controller, video, target, reason)
++          : null;
++      // The local hide is the guaranteed part. It is independent from login,
++      // network and whether Bilibili accepts or applies the feedback.
++      final localEffect = await _applyLocalRejection(
++        video,
++        effectiveTarget,
++        feedback,
++        reason,
++      );
++      final serverResult = feedbackFuture == null ? null : await feedbackFuture;
++      if (!mounted || !current()) return;
++      final message = _rejectionNotice(localEffect, serverResult);
++      if (message != null) showAppNotice(context, message);
++    } on AppFailure catch (failure) {
++      if (mounted && current() && failure.kind != AppFailureKind.cancelled) {
++        showAppNotice(context, failure.message);
++      }
++    } catch (_) {
++      if (mounted && current()) showAppNotice(context, '操作失败，请重试');
++    }
++  }
++
++  Future<_ServerFeedbackResult> _submitServerFeedback(
++    FeedController controller,
++    VideoSummary video,
++    RecommendationFeedbackTarget target,
++    RecommendationFeedbackReason? reason,
++  ) async {
++    try {
+       final submitted = await controller.rejectRecommendation(
+         video,
+         target: target,
+         reason: reason,
+       );
+-      if (submitted && mounted && current()) {
+-        final message = VideoCardFeedback.messageFor(reason?.target ?? target);
+-        showAppNotice(context, '已反馈，$message');
+-      }
++      return submitted
++          ? const _ServerFeedbackResult.submitted()
++          : const _ServerFeedbackResult.skipped();
+     } on UnknownWriteOutcome {
+-      if (mounted && current()) {
+-        showAppNotice(context, '反馈结果暂时无法确认，可手动重试');
+-      }
++      return const _ServerFeedbackResult.unknown();
+     } on AppFailure catch (failure) {
+-      if (mounted && current() && failure.kind != AppFailureKind.cancelled) {
+-        showAppNotice(context, failure.message);
++      return failure.kind == AppFailureKind.cancelled
++          ? const _ServerFeedbackResult.skipped()
++          : _ServerFeedbackResult.failed(failure.message);
++    } catch (_) {
++      return const _ServerFeedbackResult.unknown();
++    }
++  }
++
++  Future<_LocalRejection?> _applyLocalRejection(
++    VideoSummary video,
++    RecommendationFeedbackTarget target,
++    RecommendationFeedback? feedback,
++    RecommendationFeedbackReason? reason,
++  ) async {
++    final authorId =
++        video.authorId ?? UserId.tryParse(feedback?.ownerMid ?? '');
++    if (target == RecommendationFeedbackTarget.uploader &&
++        authorId != null &&
++        authorId.isValid) {
++      try {
++        await ref
++            .read(localBlacklistProvider.notifier)
++            .add(authorId, name: video.author);
++        return const _LocalRejection.uploader();
++      } catch (_) {
++        return null;
++      }
++    }
++    final channel = _channelFromFeedback(video, reason);
++    var channelBlocked = false;
++    if (channel != null) {
++      try {
++        await ref
++            .read(localBlockedChannelsProvider.notifier)
++            .add(channelId: channel.id, name: channel.name);
++        channelBlocked = true;
++      } catch (_) {}
++    }
++    var videoHidden = false;
++    final videoId = video.id.value.trim();
++    if (videoId.isNotEmpty) {
++      try {
++        await ref
++            .read(localHiddenVideosProvider.notifier)
++            .add(
++              videoId: videoId,
++              title: video.title,
++              author: video.author,
++              authorUid: authorId?.value,
++            );
++        videoHidden = true;
++      } catch (_) {}
++    }
++    if (channelBlocked && channel != null) {
++      return _LocalRejection.channel(channel.name);
++    }
++    return videoHidden ? const _LocalRejection.video() : null;
++  }
++
++  /// Bilibili's App feed exposes one channel/topic per card (`args.tid` and
++  /// `args.tname`) and offers "频道:xxx" as an App dislike reason (reason 3).
++  /// Initial feed reasons may omit `tag_id`, so fall back to the card's own
++  /// channel only when the reason names that same channel.
++  ({String id, String name})? _channelFromFeedback(
++    VideoSummary video,
++    RecommendationFeedbackReason? reason,
++  ) {
++    if (reason == null ||
++        reason.kind != RecommendationFeedbackReasonKind.dislike ||
++        reason.id != '3' ||
++        reason.target != RecommendationFeedbackTarget.content) {
++      return null;
++    }
++    final card = video.recommendationCard;
++    final appCard = card != null && card.source == RecommendationSource.app;
++    final cardId = appCard ? card.appReportFields['tid']?.trim() ?? '' : '';
++    final cardName = appCard ? video.categoryName?.trim() : null;
++    final reasonId = reason.tagId?.trim() ?? '';
++    final label = _channelReasonLabel(reason.name, reasonId, cardName);
++    var id = _validChannelId.hasMatch(reasonId) ? reasonId : '';
++    if (id.isEmpty &&
++        _validChannelId.hasMatch(cardId) &&
++        cardName != null &&
++        _normalizeChannelName(label) == _normalizeChannelName(cardName)) {
++      id = cardId;
++    }
++    if (id.isEmpty) return null;
++    final fallbackName = cardName?.isNotEmpty == true ? cardName! : id;
++    final name = label.isEmpty || label == id || label == '#$id#'
++        ? fallbackName
++        : label;
++    return (id: id, name: name);
++  }
++
++  static String _channelReasonLabel(
++    String reasonName,
++    String id,
++    String? cardName,
++  ) {
++    var label = reasonName.trim();
++    final match = _channelReasonPrefix.firstMatch(label);
++    if (match != null) label = match.group(1)?.trim() ?? '';
++    if (label.isEmpty ||
++        label == id ||
++        label == '#$id#' ||
++        RegExp(r'^#?[0-9]+#?$').hasMatch(label)) {
++      if (cardName != null && cardName.isNotEmpty) label = cardName;
++    }
++    return label;
++  }
++
++  static String _normalizeChannelName(String value) =>
++      value.replaceAll(RegExp(r'^[#＃]+|[#＃]+$'), '').trim().toLowerCase();
++
++  static final _validChannelId = RegExp(r'^[1-9][0-9]{0,19}$');
++  static final _channelReasonPrefix = RegExp(
++    r'^(?:不看)?频道(?:\s*[:：]\s*|\s+)(.*)$',
++  );
++
++  String? _rejectionNotice(
++    _LocalRejection? local,
++    _ServerFeedbackResult? server,
++  ) {
++    final localMessage = local?.notice;
++    if (localMessage != null) {
++      if (server == null) return '$localMessage（未提交 B 站反馈）';
++      if (server.submitted) return '$localMessage，并已向 B 站反馈';
++      if (server.unknown) return '$localMessage；B 站反馈结果暂时无法确认';
++      if (server.error != null) {
++        return '$localMessage；B 站反馈未生效：${server.error}';
+       }
++      return '$localMessage（未提交 B 站反馈）';
+     }
++    if (server == null) return '本地隐藏失败，请重试';
++    if (server.submitted) return '已在 B 站反馈，但本地隐藏失败，请重试';
++    if (server.unknown) return '本地隐藏失败；B 站反馈结果暂时无法确认，请重试';
++    if (server.error != null) return '本地隐藏失败；${server.error}';
++    return '本地隐藏失败，请重试';
+   }
+ 
+   Future<void> _undoRecommendationFeedback(VideoId id) async {
+@@ -669,3 +835,31 @@ final class _HomeChannelPageState extends ConsumerState<_HomeChannelPage> {
+     );
+   }
+ }
++
++final class _LocalRejection {
++  const _LocalRejection._(this.notice);
++
++  const _LocalRejection.video() : this._('已在本地隐藏该视频');
++
++  const _LocalRejection.uploader() : this._('已在本地屏蔽该 UP 主');
++
++  _LocalRejection.channel(String name) : notice = '已在本地屏蔽频道/话题「$name」';
++
++  final String notice;
++}
++
++final class _ServerFeedbackResult {
++  const _ServerFeedbackResult._({
++    this.submitted = false,
++    this.unknown = false,
++    this.error,
++  });
++  const _ServerFeedbackResult.submitted() : this._(submitted: true);
++  const _ServerFeedbackResult.skipped() : this._();
++  const _ServerFeedbackResult.unknown() : this._(unknown: true);
++  const _ServerFeedbackResult.failed(String message) : this._(error: message);
++
++  final bool submitted;
++  final bool unknown;
++  final String? error;
++}
+diff --git a/lib/features/feed/presentation/feed_video_grid.dart b/lib/features/feed/presentation/feed_video_grid.dart
+index 2fa1dd99e6e752cd7a624ac66fced5f31e4ea61d..c7a44a1f9ba84ed68e210dbe892168ae9c6bf9e3 100644
+--- a/lib/features/feed/presentation/feed_video_grid.dart
++++ b/lib/features/feed/presentation/feed_video_grid.dart
+@@ -1,3 +1,5 @@
++import 'dart:async';
++
+ import 'package:material_ui/material_ui.dart';
+ import 'package:flutter_riverpod/flutter_riverpod.dart';
+ import 'package:flutter/services.dart';
+@@ -9,11 +11,18 @@ import '../application/recommendation_reporter.dart';
+ import '../../../core/platform/external_links.dart';
+ import '../../../core/network/api_requests.dart';
+ import '../../../core/presentation/app_foreground.dart';
++import '../../local_blacklist/application/local_blacklist_controller.dart';
++import '../../local_blacklist/application/local_blocked_channels_controller.dart';
+ import '../../playback/application/recommendation_playback_registry.dart';
+ import '../../../core/presentation/workspace_activity.dart';
++import '../../../shared/ui/app_dialog.dart';
+ import '../../../shared/ui/app_notice.dart';
+ import '../../../domain/video.dart';
++import '../../../domain/video_tag.dart';
++import '../../../domain/request_cancellation.dart';
++import '../../../shared/application/video_tag_lookup_provider.dart';
+ import '../../../domain/course_address.dart';
++import '../../../domain/recommendation_source.dart';
+ import '../../../domain/responsive_layout_settings.dart';
+ import '../../../shared/application/recommendation_filter_provider.dart';
+ import '../../../shared/ui/responsive_card_grid.dart';
+@@ -242,6 +251,131 @@ final class _FeedVideoCardState extends ConsumerState<_FeedVideoCard> {
+     }
+   }
+ 
++  ({String id, String name})? get _localChannel {
++    final card = widget.video.recommendationCard;
++    if (card == null || card.source != RecommendationSource.app) return null;
++    final id = card.appReportFields['tid']?.trim() ?? '';
++    if (!RegExp(r'^[1-9][0-9]{0,19}$').hasMatch(id)) return null;
++    final name = widget.video.categoryName?.trim() ?? '';
++    return (id: id, name: name.isEmpty ? id : name);
++  }
++
++  bool get _isTagChannelCandidate {
++    final source = widget.video.recommendationCard?.source;
++    return (source == RecommendationSource.web ||
++            source == RecommendationSource.desktop) &&
++        widget.video.id.isValid;
++  }
++
++  Future<void> _localBlockChannel() async {
++    final channel = _localChannel;
++    if (channel != null) {
++      await _blockAppChannel(channel);
++      return;
++    }
++    if (!_isTagChannelCandidate) return;
++    final lookup = ref.read(videoTagLookupProvider);
++    if (lookup == null) {
++      showAppNotice(context, '当前版本暂不支持读取频道/话题标签');
++      return;
++    }
++    final selected = await showAppDialog<List<VideoTag>>(
++      context: context,
++      builder: (dialog) =>
++          _ChannelTagDialog(video: widget.video, lookup: lookup),
++    );
++    if (selected == null || selected.isEmpty || !mounted) return;
++    try {
++      final blocked = ref.read(localBlockedChannelsProvider.notifier);
++      for (final tag in selected) {
++        await blocked.add(channelId: tag.id, name: tag.name);
++      }
++      if (!mounted) return;
++      final label = selected.length == 1
++          ? '频道/话题「${selected.single.name}」'
++          : '${selected.length} 个频道/话题';
++      showAppNotice(context, '已屏蔽$label');
++    } catch (_) {
++      if (mounted) showAppNotice(context, '保存频道/话题屏蔽失败，请重试');
++    }
++  }
++
++  Future<void> _blockAppChannel(({String id, String name}) channel) async {
++    final confirmed =
++        await showAppDialog<bool>(
++          context: context,
++          builder: (dialog) => AlertDialog(
++            title: const Text('本地屏蔽此频道/话题'),
++            scrollable: true,
++            content: Text(
++              '将 B 站频道/话题「${channel.name}」加入本地屏蔽？\n\n'
++              '之后本机 App 推荐卡里，B 站给出相同频道/话题的视频都会被隐藏；按频道/话题 ID 精准匹配，不按分区名。\n\n'
++              '搜索和手动打开视频不受影响；仅在本机生效，不影响 B 站账号；可在 设置 → 推荐与过滤 → 本地黑名单 → 本地屏蔽频道/话题 中移除。',
++            ),
++            actions: [
++              TextButton(
++                autofocus: true,
++                onPressed: () => Navigator.pop(dialog),
++                child: const Text('取消'),
++              ),
++              FilledButton(
++                onPressed: () => Navigator.pop(dialog, true),
++                child: const Text('屏蔽'),
++              ),
++            ],
++          ),
++        ) ??
++        false;
++    if (!confirmed || !mounted) return;
++    try {
++      await ref
++          .read(localBlockedChannelsProvider.notifier)
++          .add(channelId: channel.id, name: channel.name);
++      if (mounted) {
++        showAppNotice(context, '已屏蔽此频道/话题「${channel.name}」');
++      }
++    } catch (_) {
++      if (mounted) showAppNotice(context, '保存频道/话题屏蔽失败，请重试');
++    }
++  }
++
++  Future<void> _localBlockUploader() async {
++    final author = widget.video.authorId;
++    if (author == null || !author.isValid) return;
++    final confirmed =
++        await showAppDialog<bool>(
++          context: context,
++          builder: (dialog) => AlertDialog(
++            title: const Text('本地拉黑此 UP 主'),
++            scrollable: true,
++            content: Text(
++              '将「${widget.video.author}」（UID ${author.value}）加入本地黑名单？\n\n只在当前设备的 BiliSail 推荐和评论区隐藏该 UP 主，不影响 B 站账号黑名单，不占用 B 站黑名单名额。',
++            ),
++            actions: [
++              TextButton(
++                autofocus: true,
++                onPressed: () => Navigator.pop(dialog),
++                child: const Text('取消'),
++              ),
++              FilledButton(
++                onPressed: () => Navigator.pop(dialog, true),
++                child: const Text('确定'),
++              ),
++            ],
++          ),
++        ) ??
++        false;
++    if (!confirmed || !mounted) return;
++    try {
++      await ref
++          .read(localBlacklistProvider.notifier)
++          .add(author, name: widget.video.author);
++      if (mounted) showAppNotice(context, '已加入本地黑名单');
++    } catch (_) {
++      if (mounted) showAppNotice(context, '保存本地黑名单失败，请重试');
++    }
++  }
++
+   @override
+   Widget build(BuildContext context) {
+     final videoRecommendation = widget.recommended && widget.video.id.isValid;
+@@ -286,6 +420,21 @@ final class _FeedVideoCardState extends ConsumerState<_FeedVideoCard> {
+     // not the entire loaded feed. Inherited theme/activity still reach it.
+     final feedbackTarget = feedback.target;
+     final recommendation = widget.video.recommendationFeedback;
++    final authorId = widget.video.authorId;
++    final tagLookupAvailable = ref.watch(videoTagLookupProvider) != null;
++    final channelBlockAvailable =
++        _localChannel != null || (_isTagChannelCandidate && tagLookupAvailable);
++    final menuActions = [
++      if (widget.recommended) ...[
++        VideoCardMenuAction.notInterested,
++        if (recommendation?.supportsUploaderFeedback == true)
++          VideoCardMenuAction.notInterestedInUploader,
++        if (widget.video.id.isValid) VideoCardMenuAction.watchLater,
++      ],
++      if (authorId != null && authorId.isValid)
++        VideoCardMenuAction.localBlockUploader,
++      if (channelBlockAvailable) VideoCardMenuAction.localBlockChannel,
++    ];
+     final child = _card ??= VideoCard(
+       key: ValueKey(widget.video.id),
+       video: widget.video,
+@@ -300,14 +449,10 @@ final class _FeedVideoCardState extends ConsumerState<_FeedVideoCard> {
+               onUndo: () => widget.onUndo(widget.video.id),
+             )
+           : null,
+-      menu: widget.recommended
+-          ? VideoCardMenu(
+-              actions: [
+-                VideoCardMenuAction.notInterested,
+-                if (recommendation?.supportsUploaderFeedback == true)
+-                  VideoCardMenuAction.notInterestedInUploader,
+-                if (widget.video.id.isValid) VideoCardMenuAction.watchLater,
+-              ],
++      menu: menuActions.isEmpty
++          ? null
++          : VideoCardMenu(
++              actions: menuActions,
+               busy: feedback.busy,
+               // Read current callbacks and data, even after a parent update
+               // that deliberately reused this card (for example login state).
+@@ -321,10 +466,16 @@ final class _FeedVideoCardState extends ConsumerState<_FeedVideoCard> {
+                 };
+                 if (target != null) {
+                   widget.onReject(widget.video, target);
++                  return;
++                }
++                if (action == VideoCardMenuAction.localBlockUploader) {
++                  unawaited(_localBlockUploader());
++                }
++                if (action == VideoCardMenuAction.localBlockChannel) {
++                  unawaited(_localBlockChannel());
+                 }
+               },
+-            )
+-          : null,
++            ),
+     );
+     final reporter = widget.reporter;
+     final card = widget.video.recommendationCard;
+@@ -349,3 +500,146 @@ final class _FeedVideoCardState extends ConsumerState<_FeedVideoCard> {
+     );
+   }
+ }
++
++final class _ChannelTagDialog extends StatefulWidget {
++  const _ChannelTagDialog({required this.video, required this.lookup});
++
++  final VideoSummary video;
++  final VideoTagLookup lookup;
++
++  @override
++  State<_ChannelTagDialog> createState() => _ChannelTagDialogState();
++}
++
++final class _ChannelTagDialogState extends State<_ChannelTagDialog> {
++  final RequestCancellation _cancellation = RequestCancellation();
++  List<VideoTag> _tags = const [];
++  final Set<String> _selected = {};
++  bool _loading = true;
++  bool _failed = false;
++
++  @override
++  void initState() {
++    super.initState();
++    _load();
++  }
++
++  @override
++  void dispose() {
++    _cancellation.cancel();
++    super.dispose();
++  }
++
++  Future<void> _load() async {
++    setState(() {
++      _loading = true;
++      _failed = false;
++    });
++    try {
++      final tags = await widget.lookup.loadTagDetails(
++        widget.video.id,
++        cancellation: _cancellation,
++      );
++      if (!mounted) return;
++      setState(() {
++        _tags = tags;
++        _loading = false;
++        _selected.removeWhere(
++          (selected) => !tags.any((tag) => tag.id == selected),
++        );
++      });
++    } catch (_) {
++      if (!mounted) return;
++      setState(() {
++        _loading = false;
++        _failed = true;
++      });
++    }
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    final canSubmit = !_loading && !_failed && _selected.isNotEmpty;
++    return AlertDialog(
++      title: const Text('本地屏蔽此频道/话题'),
++      scrollable: true,
++      content: SizedBox(
++        width: 440,
++        child: _loading
++            ? const SizedBox(
++                height: 80,
++                child: Center(child: CircularProgressIndicator()),
++              )
++            : _failed
++            ? Column(
++                mainAxisSize: MainAxisSize.min,
++                children: [
++                  const Text('频道/话题标签加载失败'),
++                  TextButton(onPressed: _load, child: const Text('重试')),
++                ],
++              )
++            : _tags.isEmpty
++            ? const Text('没有找到可屏蔽的频道/话题标签。')
++            : Column(
++                mainAxisSize: MainAxisSize.min,
++                crossAxisAlignment: CrossAxisAlignment.start,
++                children: [
++                  Text(
++                    '选择要屏蔽的频道/话题；之后桌面/Web 推荐中带有这些标签的视频会在本机隐藏。',
++                    style: Theme.of(context).textTheme.bodySmall,
++                  ),
++                  const SizedBox(height: 8),
++                  for (final tag in _tags)
++                    CheckboxListTile(
++                      value: _selected.contains(tag.id),
++                      onChanged: (value) {
++                        setState(() {
++                          if (value == true) {
++                            _selected.add(tag.id);
++                          } else {
++                            _selected.remove(tag.id);
++                          }
++                        });
++                      },
++                      title: Text(
++                        tag.name,
++                        maxLines: 2,
++                        overflow: TextOverflow.ellipsis,
++                      ),
++                      subtitle: tag.type.isEmpty
++                          ? null
++                          : Text(_tagTypeLabel(tag.type)),
++                      dense: true,
++                      controlAffinity: ListTileControlAffinity.leading,
++                    ),
++                ],
++              ),
++      ),
++      actions: [
++        TextButton(
++          onPressed: () => Navigator.of(context).pop(),
++          child: const Text('取消'),
++        ),
++        FilledButton(
++          onPressed: canSubmit
++              ? () {
++                  final chosen = [
++                    for (final tag in _tags)
++                      if (_selected.contains(tag.id)) tag,
++                  ];
++                  Navigator.of(context).pop(chosen);
++                }
++              : null,
++          child: const Text('屏蔽'),
++        ),
++      ],
++    );
++  }
++
++  static String _tagTypeLabel(String type) => switch (type) {
++    'topic' => '话题',
++    'old_channel' => '频道',
++    'bgm' => '背景音乐',
++    _ => '标签',
++  };
++}
+diff --git a/lib/features/feed/presentation/home_content.dart b/lib/features/feed/presentation/home_content.dart
+index 7994ca92466bbf876567af26d1c0344d60a1abae..ca9b782980758d30f07245d01059a6c0d7d2843e 100644
+--- a/lib/features/feed/presentation/home_content.dart
++++ b/lib/features/feed/presentation/home_content.dart
+@@ -44,6 +44,7 @@ import 'pgc_home_header.dart';
+ import 'favorite_folder_edit_dialog.dart';
+ import '../application/home_controller.dart';
+ import '../application/dynamic_authors_controller.dart';
++import '../application/dynamic_updates_controller.dart';
+ import '../domain/dynamic_author.dart';
+ import '../application/favorite_playback_queue.dart';
+ import '../application/watch_later_removal_controller.dart';
+@@ -51,6 +52,52 @@ import '../domain/home_channel.dart';
+ import '../domain/home_repository.dart';
+ import '../domain/pgc_filter.dart';
+ 
++final class _DynamicUpdatesBanner extends StatelessWidget {
++  const _DynamicUpdatesBanner({required this.count, required this.onTap});
++
++  final int count;
++  final VoidCallback onTap;
++
++  @override
++  Widget build(BuildContext context) {
++    final colors = Theme.of(context).colorScheme;
++    final label = count > 99 ? '有 99+ 条新动态，点击查看' : '有 $count 条新动态，点击查看';
++    return Material(
++      color: colors.errorContainer,
++      child: InkWell(
++        onTap: onTap,
++        child: Padding(
++          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
++          child: Row(
++            children: [
++              Container(
++                width: 8,
++                height: 8,
++                decoration: BoxDecoration(
++                  color: colors.error,
++                  shape: BoxShape.circle,
++                ),
++              ),
++              const SizedBox(width: 8),
++              Expanded(
++                child: Text(
++                  label,
++                  style: TextStyle(color: colors.onErrorContainer),
++                ),
++              ),
++              Icon(
++                Icons.refresh_rounded,
++                size: 18,
++                color: colors.onErrorContainer,
++              ),
++            ],
++          ),
++        ),
++      ),
++    );
++  }
++}
++
+ final class HomeContent extends ConsumerStatefulWidget {
+   const HomeContent({
+     super.key,
+@@ -203,6 +250,9 @@ final class _HomeContentState extends ConsumerState<HomeContent> {
+         ? filteredFollowsProvider((query: query, status: followStatus))
+         : homeControllerProvider(query);
+     final feed = ref.watch(provider);
++    final dynamicUpdates = isDynamic && author == null
++        ? ref.watch(dynamicUpdatesProvider).count
++        : 0;
+     final controller = ref.read(provider.notifier);
+     final pgcIndex = repository is HomePgcRepository && query.isPgcIndex;
+     final shelves = pgcIndex
+@@ -285,6 +335,23 @@ final class _HomeContentState extends ConsumerState<HomeContent> {
+             controller: scrollController,
+             physics: const AlwaysScrollableScrollPhysics(),
+             slivers: [
++              if (isDynamic && author == null && dynamicUpdates > 0)
++                SliverToBoxAdapter(
++                  key: const ValueKey('dynamic-updates-banner'),
++                  child: _DynamicUpdatesBanner(
++                    count: dynamicUpdates,
++                    onTap: () async {
++                      await refresh();
++                      if (scrollController.hasClients) {
++                        await scrollController.animateTo(
++                          0,
++                          duration: const Duration(milliseconds: 250),
++                          curve: Curves.easeOut,
++                        );
++                      }
++                    },
++                  ),
++                ),
+               if (liveBrowse && areas != null)
+                 areas.items.when(
+                   loading: () => const SliverToBoxAdapter(
+diff --git a/lib/features/local_blacklist/application/local_blacklist_controller.dart b/lib/features/local_blacklist/application/local_blacklist_controller.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..7bea83e3ba52f1b76f51f5990b4dc0bb788640a4
+--- /dev/null
++++ b/lib/features/local_blacklist/application/local_blacklist_controller.dart
+@@ -0,0 +1,137 @@
++import 'dart:async';
++
++import 'package:flutter_riverpod/flutter_riverpod.dart';
++
++import '../../../domain/user.dart';
++import '../domain/local_blacklist_codec.dart';
++import '../domain/local_blacklist_entry.dart';
++import '../domain/local_blacklist_repository.dart';
++
++/// Provided by the app composition root; tests may override it with a fake.
++final localBlacklistRepositoryProvider = Provider<LocalBlacklistRepository>(
++  (ref) => throw UnimplementedError(
++    'LocalBlacklistRepository must be provided by app',
++  ),
++);
++
++final localBlacklistProvider =
++    AsyncNotifierProvider<LocalBlacklistController, LocalBlacklistState>(
++      LocalBlacklistController.new,
++    );
++
++/// The current blocked uids, synchronously available once loaded.
++///
++/// Consumers only need this projection; changes rebuild them automatically.
++final localBlacklistUidsProvider = Provider<Set<UserId>>(
++  (ref) => ref.watch(localBlacklistProvider).value?.uids ?? const <UserId>{},
++);
++
++final class LocalBlacklistState {
++  LocalBlacklistState(Iterable<LocalBlacklistEntry> entries)
++    : this._(_sorted(entries));
++
++  LocalBlacklistState._(List<LocalBlacklistEntry> entries)
++    : entries = List.unmodifiable(entries),
++      uids = Set.unmodifiable(entries.map((entry) => entry.uid));
++
++  static List<LocalBlacklistEntry> _sorted(
++    Iterable<LocalBlacklistEntry> entries,
++  ) => [...entries]
++    ..sort((left, right) {
++      final byTime = right.addedAt.compareTo(left.addedAt);
++      return byTime != 0 ? byTime : left.uid.value.compareTo(right.uid.value);
++    });
++
++  final List<LocalBlacklistEntry> entries;
++  final Set<UserId> uids;
++
++  int get length => entries.length;
++  bool get isEmpty => entries.isEmpty;
++
++  LocalBlacklistEntry? entryFor(UserId uid) {
++    for (final entry in entries) {
++      if (entry.uid == uid) return entry;
++    }
++    return null;
++  }
++}
++
++final class LocalBlacklistController
++    extends AsyncNotifier<LocalBlacklistState> {
++  Future<void> _writes = Future<void>.value();
++
++  LocalBlacklistRepository get _repository =>
++      ref.read(localBlacklistRepositoryProvider);
++
++  @override
++  Future<LocalBlacklistState> build() async {
++    await _writes;
++    return LocalBlacklistState(await _repository.load());
++  }
++
++  Future<void> add(UserId uid, {String name = ''}) async {
++    final cleanName = shortenLocalBlacklistName(name);
++    await _mutate((current) async {
++      final existing = current.entryFor(uid);
++      final entry = LocalBlacklistEntry(
++        uid: uid,
++        name: cleanName.isEmpty ? (existing?.name ?? '') : cleanName,
++        addedAt: existing?.addedAt ?? DateTime.now(),
++      );
++      await _repository.upsertAll([entry]);
++      return LocalBlacklistState([
++        ...current.entries.where((item) => item.uid != uid),
++        entry,
++      ]);
++    });
++  }
++
++  Future<void> remove(UserId uid) async {
++    await _mutate((current) async {
++      if (current.entryFor(uid) == null) return current;
++      await _repository.remove(uid);
++      return LocalBlacklistState(
++        current.entries.where((entry) => entry.uid != uid),
++      );
++    });
++  }
++
++  /// Merges imported entries; existing rows keep their added time. Returns the
++  /// number of entries processed from [incoming].
++  Future<int> merge(Iterable<LocalBlacklistEntry> incoming) async {
++    final list = incoming.toList(growable: false);
++    if (list.isEmpty) return 0;
++    await _mutate((current) async {
++      final byUid = {
++        for (final entry in current.entries) entry.uid.value: entry,
++      };
++      final changed = <LocalBlacklistEntry>[];
++      for (final raw in list) {
++        final existing = byUid[raw.uid.value];
++        final entry = LocalBlacklistEntry(
++          uid: raw.uid,
++          name: raw.name.isNotEmpty ? raw.name : (existing?.name ?? ''),
++          addedAt: existing?.addedAt ?? raw.addedAt,
++        );
++        byUid[raw.uid.value] = entry;
++        changed.add(entry);
++      }
++      await _repository.upsertAll(changed);
++      return LocalBlacklistState(byUid.values);
++    });
++    return list.length;
++  }
++
++  Future<void> _mutate(
++    Future<LocalBlacklistState> Function(LocalBlacklistState current) change,
++  ) async {
++    await future;
++    final write = _writes.then((_) async {
++      if (!ref.mounted) return;
++      final next = await change(state.requireValue);
++      if (ref.mounted) state = AsyncData(next);
++    });
++    _writes = write.then((_) {}, onError: (Object _, StackTrace _) {});
++    await write;
++  }
++}
+diff --git a/lib/features/local_blacklist/application/local_blocked_channels_controller.dart b/lib/features/local_blacklist/application/local_blocked_channels_controller.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..711bad77a547b1a424a7ccb5bc7f316cf6510a08
+--- /dev/null
++++ b/lib/features/local_blacklist/application/local_blocked_channels_controller.dart
+@@ -0,0 +1,149 @@
++import 'dart:async';
++
++import 'package:flutter_riverpod/flutter_riverpod.dart';
++
++import '../domain/local_blocked_channel.dart';
++import '../domain/local_blocked_channel_repository.dart';
++
++/// Provided by the app composition root; tests may override it with a fake.
++final localBlockedChannelRepositoryProvider =
++    Provider<LocalBlockedChannelRepository>(
++      (ref) => throw UnimplementedError(
++        'LocalBlockedChannelRepository must be provided by app',
++      ),
++    );
++
++final localBlockedChannelsProvider =
++    AsyncNotifierProvider<
++      LocalBlockedChannelsController,
++      LocalBlockedChannelsState
++    >(LocalBlockedChannelsController.new);
++
++/// Channel/topic ids blocked on this device, synchronously available once
++/// loaded. Recommendation filters and management screens watch this projection.
++final localBlockedChannelIdsProvider = Provider<Set<String>>(
++  (ref) =>
++      ref.watch(localBlockedChannelsProvider).value?.ids ?? const <String>{},
++);
++
++final class LocalBlockedChannelsState {
++  LocalBlockedChannelsState(Iterable<LocalBlockedChannel> entries)
++    : this._(_sorted(entries));
++
++  LocalBlockedChannelsState._(List<LocalBlockedChannel> entries)
++    : entries = List.unmodifiable(entries),
++      ids = Set.unmodifiable(entries.map((entry) => entry.channelId));
++
++  static List<LocalBlockedChannel> _sorted(
++    Iterable<LocalBlockedChannel> entries,
++  ) => [...entries]..sort((left, right) {
++    final byTime = right.addedAt.compareTo(left.addedAt);
++    return byTime != 0 ? byTime : left.channelId.compareTo(right.channelId);
++  });
++
++  final List<LocalBlockedChannel> entries;
++  final Set<String> ids;
++
++  int get length => entries.length;
++  bool get isEmpty => entries.isEmpty;
++
++  LocalBlockedChannel? entryFor(String channelId) {
++    for (final entry in entries) {
++      if (entry.channelId == channelId) return entry;
++    }
++    return null;
++  }
++}
++
++final class LocalBlockedChannelsController
++    extends AsyncNotifier<LocalBlockedChannelsState> {
++  Future<void> _writes = Future<void>.value();
++
++  LocalBlockedChannelRepository get _repository =>
++      ref.read(localBlockedChannelRepositoryProvider);
++
++  @override
++  Future<LocalBlockedChannelsState> build() async {
++    await _writes;
++    return LocalBlockedChannelsState(await _repository.load());
++  }
++
++  Future<void> add({required String channelId, required String name}) async {
++    final id = channelId.trim();
++    if (!_channelId.hasMatch(id)) {
++      throw ArgumentError.value(channelId, 'channelId');
++    }
++    final cleanName = _shorten(
++      _cleanName(name),
++      localBlockedChannelMaximumNameRunes,
++    );
++    await _mutate((current) async {
++      final existing = current.entryFor(id);
++      final entry = LocalBlockedChannel(
++        channelId: id,
++        name: cleanName.isEmpty
++            ? (existing?.name ?? id)
++            : cleanName,
++        addedAt: existing?.addedAt ?? DateTime.now(),
++      );
++      final next = LocalBlockedChannelsState([
++        ...current.entries.where((item) => item.channelId != id),
++        entry,
++      ]);
++      final bounded = next.entries
++          .take(localBlockedChannelMaximumEntries)
++          .toList();
++      await _repository.save(bounded);
++      return LocalBlockedChannelsState(bounded);
++    });
++  }
++
++  Future<void> remove(String channelId) async {
++    await _mutate((current) async {
++      if (current.entryFor(channelId) == null) return current;
++      final next = current.entries
++          .where((entry) => entry.channelId != channelId)
++          .toList(growable: false);
++      await _repository.save(next);
++      return LocalBlockedChannelsState(next);
++    });
++  }
++
++  Future<void> clear() async {
++    await _mutate((current) async {
++      if (current.isEmpty) return current;
++      await _repository.save(const []);
++      return LocalBlockedChannelsState(const []);
++    });
++  }
++
++  Future<void> _mutate(
++    Future<LocalBlockedChannelsState> Function(LocalBlockedChannelsState current)
++    change,
++  ) async {
++    await future;
++    final write = _writes.then((_) async {
++      if (!ref.mounted) return;
++      final next = await change(state.requireValue);
++      if (ref.mounted) state = AsyncData(next);
++    });
++    _writes = write.then((_) {}, onError: (Object _, StackTrace _) {});
++    await write;
++  }
++
++  static String _shorten(String value, int maxRunes) {
++    final trimmed = value.trim();
++    final runes = trimmed.runes;
++    if (runes.length <= maxRunes) return trimmed;
++    return String.fromCharCodes(runes.take(maxRunes));
++  }
++
++  static final _channelId = RegExp(r'^[1-9][0-9]{0,19}$');
++  static final _controlCharacters = RegExp(r'[\x00-\x1f\x7f]');
++
++  // Keep the public error behavior consistent with the repository parser for
++  // names carrying control characters; such names are simply stored without
++  // the rejected characters.
++  static String _cleanName(String value) =>
++      value.replaceAll(_controlCharacters, '').trim();
++}
+diff --git a/lib/features/local_blacklist/application/local_hidden_videos_controller.dart b/lib/features/local_blacklist/application/local_hidden_videos_controller.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..6ce9b1486005ec7e7698f844c153156b976d356d
+--- /dev/null
++++ b/lib/features/local_blacklist/application/local_hidden_videos_controller.dart
+@@ -0,0 +1,143 @@
++import 'dart:async';
++
++import 'package:flutter_riverpod/flutter_riverpod.dart';
++
++import '../../../domain/user.dart';
++import '../domain/local_hidden_video.dart';
++import '../domain/local_hidden_video_repository.dart';
++
++/// Provided by the app composition root; tests may override it with a fake.
++final localHiddenVideoRepositoryProvider = Provider<LocalHiddenVideoRepository>(
++  (ref) => throw UnimplementedError(
++    'LocalHiddenVideoRepository must be provided by app',
++  ),
++);
++
++final localHiddenVideosProvider =
++    AsyncNotifierProvider<LocalHiddenVideosController, LocalHiddenVideosState>(
++      LocalHiddenVideosController.new,
++    );
++
++/// Video ids hidden on this device, synchronously available once loaded.
++/// Recommendation filters and management screens watch this projection.
++final localHiddenVideoIdsProvider = Provider<Set<String>>(
++  (ref) => ref.watch(localHiddenVideosProvider).value?.ids ?? const <String>{},
++);
++
++final class LocalHiddenVideosState {
++  LocalHiddenVideosState(Iterable<LocalHiddenVideo> entries)
++    : this._(_sorted(entries));
++
++  LocalHiddenVideosState._(List<LocalHiddenVideo> entries)
++    : entries = List.unmodifiable(entries),
++      ids = Set.unmodifiable(entries.map((entry) => entry.videoId));
++
++  static List<LocalHiddenVideo> _sorted(Iterable<LocalHiddenVideo> entries) =>
++      [...entries]..sort((left, right) {
++        final byTime = right.addedAt.compareTo(left.addedAt);
++        return byTime != 0 ? byTime : left.videoId.compareTo(right.videoId);
++      });
++
++  final List<LocalHiddenVideo> entries;
++  final Set<String> ids;
++
++  int get length => entries.length;
++  bool get isEmpty => entries.isEmpty;
++
++  LocalHiddenVideo? entryFor(String videoId) {
++    for (final entry in entries) {
++      if (entry.videoId == videoId) return entry;
++    }
++    return null;
++  }
++}
++
++final class LocalHiddenVideosController
++    extends AsyncNotifier<LocalHiddenVideosState> {
++  Future<void> _writes = Future<void>.value();
++
++  LocalHiddenVideoRepository get _repository =>
++      ref.read(localHiddenVideoRepositoryProvider);
++
++  @override
++  Future<LocalHiddenVideosState> build() async {
++    await _writes;
++    return LocalHiddenVideosState(await _repository.load());
++  }
++
++  Future<void> add({
++    required String videoId,
++    required String title,
++    required String author,
++    String? authorUid,
++  }) async {
++    final id = videoId.trim();
++    if (id.isEmpty || id.length > 512 || _controlCharacters.hasMatch(id)) {
++      throw ArgumentError.value(videoId, 'videoId');
++    }
++    final cleanTitle = _shorten(title, localHiddenVideoMaximumTitleRunes);
++    final cleanAuthor = _shorten(author, localHiddenVideoMaximumAuthorRunes);
++    final parsedUid = authorUid == null ? null : UserId.tryParse(authorUid);
++    await _mutate((current) async {
++      final existing = current.entryFor(id);
++      final entry = LocalHiddenVideo(
++        videoId: id,
++        title: cleanTitle.isEmpty ? (existing?.title ?? '') : cleanTitle,
++        author: cleanAuthor.isEmpty ? (existing?.author ?? '') : cleanAuthor,
++        authorUid: parsedUid ?? existing?.authorUid,
++        addedAt: existing?.addedAt ?? DateTime.now(),
++      );
++      final next = LocalHiddenVideosState([
++        ...current.entries.where((item) => item.videoId != id),
++        entry,
++      ]);
++      final bounded = next.entries
++          .take(localHiddenVideoMaximumEntries)
++          .toList();
++      await _repository.save(bounded);
++      return LocalHiddenVideosState(bounded);
++    });
++  }
++
++  Future<void> remove(String videoId) async {
++    await _mutate((current) async {
++      if (current.entryFor(videoId) == null) return current;
++      final next = current.entries
++          .where((entry) => entry.videoId != videoId)
++          .toList(growable: false);
++      await _repository.save(next);
++      return LocalHiddenVideosState(next);
++    });
++  }
++
++  Future<void> clear() async {
++    await _mutate((current) async {
++      if (current.isEmpty) return current;
++      await _repository.save(const []);
++      return LocalHiddenVideosState(const []);
++    });
++  }
++
++  Future<void> _mutate(
++    Future<LocalHiddenVideosState> Function(LocalHiddenVideosState current)
++    change,
++  ) async {
++    await future;
++    final write = _writes.then((_) async {
++      if (!ref.mounted) return;
++      final next = await change(state.requireValue);
++      if (ref.mounted) state = AsyncData(next);
++    });
++    _writes = write.then((_) {}, onError: (Object _, StackTrace _) {});
++    await write;
++  }
++
++  static String _shorten(String value, int maxRunes) {
++    final trimmed = value.trim();
++    final runes = trimmed.runes;
++    if (runes.length <= maxRunes) return trimmed;
++    return String.fromCharCodes(runes.take(maxRunes));
++  }
++
++  static final _controlCharacters = RegExp(r'[\x00-\x1f\x7f]');
++}
+diff --git a/lib/features/local_blacklist/data/settings_local_blocked_channel_repository.dart b/lib/features/local_blacklist/data/settings_local_blocked_channel_repository.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..1156d95e050b30cf5ada5f30789cec4309c9cee7
+--- /dev/null
++++ b/lib/features/local_blacklist/data/settings_local_blocked_channel_repository.dart
+@@ -0,0 +1,90 @@
++import 'dart:convert';
++
++import '../../../core/storage/app_database.dart';
++import '../domain/local_blocked_channel.dart';
++import '../domain/local_blocked_channel_repository.dart';
++
++/// Stores the local blocked-channel list as one versioned JSON value in the
++/// settings table. No schema migration or account data is involved.
++final class SettingsLocalBlockedChannelRepository
++    implements LocalBlockedChannelRepository {
++  SettingsLocalBlockedChannelRepository(this.database);
++
++  final AppDatabase database;
++
++  static const key = 'local_blocked_channels.v1';
++
++  static final _channelId = RegExp(r'^[1-9][0-9]{0,19}$');
++
++  @override
++  Future<List<LocalBlockedChannel>> load() async {
++    final raw = await database.readSetting(key);
++    if (raw == null || raw.trim().isEmpty) return const [];
++    try {
++      final decoded = jsonDecode(raw);
++      if (decoded is! Map) return const [];
++      final items = decoded['items'];
++      if (items is! List) return const [];
++      final byId = <String, LocalBlockedChannel>{};
++      for (final item in items) {
++        if (item is! Map) continue;
++        final rawId = item['channelId'];
++        if (rawId is! String) continue;
++        final channelId = rawId.trim();
++        if (!_channelId.hasMatch(channelId)) continue;
++        final rawName = item['name'];
++        final rawAdded = item['addedAtMs'];
++        if (rawAdded is! int || rawAdded < 0 || rawAdded > 8640000000000000) {
++          continue;
++        }
++        if (byId.containsKey(channelId)) continue;
++        final name = rawName is String
++            ? _shorten(rawName, localBlockedChannelMaximumNameRunes)
++            : '';
++        byId[channelId] = LocalBlockedChannel(
++          channelId: channelId,
++          name: name.isEmpty ? channelId : name,
++          addedAt: DateTime.fromMillisecondsSinceEpoch(rawAdded),
++        );
++      }
++      final entries = byId.values.toList()..sort(_byNewest);
++      return List.unmodifiable(entries.take(localBlockedChannelMaximumEntries));
++    } on FormatException {
++      return const [];
++    } on TypeError {
++      return const [];
++    }
++  }
++
++  @override
++  Future<void> save(List<LocalBlockedChannel> entries) async {
++    final sorted = [...entries]..sort(_byNewest);
++    final saved = sorted.take(localBlockedChannelMaximumEntries);
++    await database.writeSetting(
++      key,
++      jsonEncode({
++        'version': 1,
++        'items': [
++          for (final entry in saved)
++            {
++              'channelId': entry.channelId,
++              'name': entry.name,
++              'addedAtMs': entry.addedAt.millisecondsSinceEpoch,
++            },
++        ],
++      }),
++    );
++  }
++
++  static int _byNewest(LocalBlockedChannel left, LocalBlockedChannel right) {
++    final byTime = right.addedAt.compareTo(left.addedAt);
++    return byTime != 0 ? byTime : left.channelId.compareTo(right.channelId);
++  }
++
++  static String _shorten(String value, int maxRunes) {
++    final trimmed = value.trim();
++    final runes = trimmed.runes;
++    if (runes.length <= maxRunes) return trimmed;
++    return String.fromCharCodes(runes.take(maxRunes));
++  }
++}
+diff --git a/lib/features/local_blacklist/data/settings_local_hidden_video_repository.dart b/lib/features/local_blacklist/data/settings_local_hidden_video_repository.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..aed0c82fb626f68b43fe3adc16b3e0b2b5bc1d04
+--- /dev/null
++++ b/lib/features/local_blacklist/data/settings_local_hidden_video_repository.dart
+@@ -0,0 +1,102 @@
++import 'dart:convert';
++
++import '../../../core/storage/app_database.dart';
++import '../../../domain/user.dart';
++import '../domain/local_hidden_video.dart';
++import '../domain/local_hidden_video_repository.dart';
++
++/// Stores the local hidden-video list as one versioned JSON value in the
++/// existing settings table. No schema migration or account data is needed.
++final class SettingsLocalHiddenVideoRepository
++    implements LocalHiddenVideoRepository {
++  SettingsLocalHiddenVideoRepository(this.database);
++
++  final AppDatabase database;
++
++  static const key = 'local_hidden_videos.v1';
++
++  @override
++  Future<List<LocalHiddenVideo>> load() async {
++    final raw = await database.readSetting(key);
++    if (raw == null || raw.trim().isEmpty) return const [];
++    try {
++      final decoded = jsonDecode(raw);
++      if (decoded is! Map) return const [];
++      final items = decoded['items'];
++      if (items is! List) return const [];
++      final byId = <String, LocalHiddenVideo>{};
++      for (final item in items) {
++        if (item is! Map) continue;
++        final rawId = item['videoId'];
++        if (rawId is! String) continue;
++        final videoId = rawId.trim();
++        if (videoId.isEmpty ||
++            videoId.length > 512 ||
++            _controlCharacters.hasMatch(videoId)) {
++          continue;
++        }
++        final rawTitle = item['title'];
++        final rawAuthor = item['author'];
++        final rawUid = item['authorUid'];
++        final rawAdded = item['addedAtMs'];
++        if (rawAdded is! int || rawAdded < 0 || rawAdded > 8640000000000000) {
++          continue;
++        }
++        if (byId.containsKey(videoId)) continue;
++        byId[videoId] = LocalHiddenVideo(
++          videoId: videoId,
++          title: rawTitle is String
++              ? _shorten(rawTitle, localHiddenVideoMaximumTitleRunes)
++              : '',
++          author: rawAuthor is String
++              ? _shorten(rawAuthor, localHiddenVideoMaximumAuthorRunes)
++              : '',
++          authorUid: rawUid is String ? UserId.tryParse(rawUid) : null,
++          addedAt: DateTime.fromMillisecondsSinceEpoch(rawAdded),
++        );
++      }
++      final entries = byId.values.toList()..sort(_byNewest);
++      return List.unmodifiable(entries.take(localHiddenVideoMaximumEntries));
++    } on FormatException {
++      return const [];
++    } on TypeError {
++      return const [];
++    }
++  }
++
++  @override
++  Future<void> save(List<LocalHiddenVideo> entries) async {
++    final sorted = [...entries]..sort(_byNewest);
++    final saved = sorted.take(localHiddenVideoMaximumEntries);
++    await database.writeSetting(
++      key,
++      jsonEncode({
++        'version': 1,
++        'items': [
++          for (final entry in saved)
++            {
++              'videoId': entry.videoId,
++              'title': entry.title,
++              'author': entry.author,
++              if (entry.authorUid != null) 'authorUid': entry.authorUid!.value,
++              'addedAtMs': entry.addedAt.millisecondsSinceEpoch,
++            },
++        ],
++      }),
++    );
++  }
++
++  static int _byNewest(LocalHiddenVideo left, LocalHiddenVideo right) {
++    final byTime = right.addedAt.compareTo(left.addedAt);
++    return byTime != 0 ? byTime : left.videoId.compareTo(right.videoId);
++  }
++
++  static String _shorten(String value, int maxRunes) {
++    final trimmed = value.trim();
++    final runes = trimmed.runes;
++    if (runes.length <= maxRunes) return trimmed;
++    return String.fromCharCodes(runes.take(maxRunes));
++  }
++
++  static final _controlCharacters = RegExp(r'[\x00-\x1f\x7f]');
++}
+diff --git a/lib/features/local_blacklist/data/sqlite_local_blacklist_repository.dart b/lib/features/local_blacklist/data/sqlite_local_blacklist_repository.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..700b9ad24e1d4176f76ff97b510e1f4eb05a6899
+--- /dev/null
++++ b/lib/features/local_blacklist/data/sqlite_local_blacklist_repository.dart
+@@ -0,0 +1,76 @@
++import 'package:drift/drift.dart';
++
++import '../../../core/storage/app_database.dart';
++import '../../../domain/user.dart';
++import '../domain/local_blacklist_entry.dart';
++import '../domain/local_blacklist_repository.dart';
++
++final class SqliteLocalBlacklistRepository implements LocalBlacklistRepository {
++  SqliteLocalBlacklistRepository(this.database);
++
++  final AppDatabase database;
++
++  @override
++  Future<List<LocalBlacklistEntry>> load() async {
++    final rows = await database.customSelect('''
++      SELECT uid, name, added_at_ms
++      FROM local_blacklist
++      ORDER BY added_at_ms DESC, uid ASC
++    ''').get();
++    final entries = <LocalBlacklistEntry>[];
++    for (final row in rows) {
++      final uid = UserId.tryParse(row.read<String>('uid'));
++      if (uid == null) continue;
++      entries.add(
++        LocalBlacklistEntry(
++          uid: uid,
++          name: row.read<String>('name'),
++          addedAt: DateTime.fromMillisecondsSinceEpoch(
++            row.read<int>('added_at_ms'),
++          ),
++        ),
++      );
++    }
++    return List.unmodifiable(entries);
++  }
++
++  @override
++  Future<void> upsertAll(Iterable<LocalBlacklistEntry> entries) async {
++    final list = entries.toList(growable: false);
++    if (list.isEmpty) return;
++    await database.transaction(() async {
++      for (final entry in list) {
++        // Avoid SQLite UPSERT syntax: devices on API 24 may ship SQLite 3.9.
++        final existing =
++            (await database
++                    .customSelect(
++                      'SELECT name, added_at_ms FROM local_blacklist WHERE uid = ?',
++                      variables: [Variable<String>(entry.uid.value)],
++                    )
++                    .get())
++                .firstOrNull;
++        final savedName = existing?.read<String>('name') ?? '';
++        final savedAt = existing?.read<int>('added_at_ms');
++        final addedAt = savedAt == null
++            ? entry.addedAt.millisecondsSinceEpoch
++            : (savedAt < entry.addedAt.millisecondsSinceEpoch
++                  ? savedAt
++                  : entry.addedAt.millisecondsSinceEpoch);
++        await database.customStatement(
++          'INSERT OR REPLACE INTO local_blacklist(uid, name, added_at_ms) VALUES (?, ?, ?)',
++          [
++            entry.uid.value,
++            entry.name.isNotEmpty ? entry.name : savedName,
++            addedAt,
++          ],
++        );
++      }
++    });
++  }
++
++  @override
++  Future<void> remove(UserId uid) => database.customStatement(
++    'DELETE FROM local_blacklist WHERE uid = ?',
++    [uid.value],
++  );
++}
+diff --git a/lib/features/local_blacklist/domain/local_blacklist_codec.dart b/lib/features/local_blacklist/domain/local_blacklist_codec.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..33c2877c5c329fd7895365da321655075f127ad6
+--- /dev/null
++++ b/lib/features/local_blacklist/domain/local_blacklist_codec.dart
+@@ -0,0 +1,102 @@
++import 'dart:convert';
++
++import '../../../domain/user.dart';
++import 'local_blacklist_entry.dart';
++
++const String localBlacklistFormat = 'bilisail-local-blacklist';
++const int localBlacklistFormatVersion = 1;
++const int localBlacklistMaximumEntries = 100000;
++const int localBlacklistMaximumNameRunes = 64;
++
++String shortenLocalBlacklistName(String name) => String.fromCharCodes(
++  name.trim().runes.take(localBlacklistMaximumNameRunes),
++);
++
++String encodeLocalBlacklist(Iterable<LocalBlacklistEntry> entries) =>
++    const JsonEncoder.withIndent('  ').convert({
++      'format': localBlacklistFormat,
++      'version': localBlacklistFormatVersion,
++      'entries': [
++        for (final entry in entries)
++          {
++            'uid': entry.uid.value,
++            'name': entry.name,
++            'addedAtMs': entry.addedAt.millisecondsSinceEpoch,
++          },
++      ],
++    });
++
++/// Accepts the export format above, a bare JSON object list, bare uid strings
++/// or newline separated `uid 昵称` lines. Invalid uids are skipped.
++List<LocalBlacklistEntry> decodeLocalBlacklist(String source) {
++  final trimmed = source.trim();
++  if (trimmed.isEmpty) return const [];
++  final Object? decoded;
++  try {
++    decoded = jsonDecode(trimmed);
++  } on FormatException {
++    return _decodeLines(trimmed);
++  }
++  final Object? rawEntries = decoded is Map<String, Object?>
++      ? decoded['entries']
++      : decoded;
++  if (rawEntries is! List) {
++    throw const FormatException('不是有效的本地黑名单');
++  }
++  if (rawEntries.length > localBlacklistMaximumEntries) {
++    throw const FormatException('名单条目过多');
++  }
++  final now = DateTime.now().millisecondsSinceEpoch;
++  final seen = <String>{};
++  final result = <LocalBlacklistEntry>[];
++  for (final raw in rawEntries) {
++    String? rawUid;
++    var name = '';
++    int? addedAtMs;
++    if (raw is String) {
++      rawUid = raw;
++    } else if (raw is Map<String, Object?>) {
++      rawUid = raw['uid']?.toString();
++      final valueName = raw['name'];
++      if (valueName is String) name = valueName;
++      final valueAddedAt = raw['addedAtMs'];
++      if (valueAddedAt is int && valueAddedAt > 0) addedAtMs = valueAddedAt;
++    }
++    final uid = UserId.tryParse(rawUid?.trim());
++    if (uid == null || !seen.add(uid.value)) continue;
++    result.add(
++      LocalBlacklistEntry(
++        uid: uid,
++        name: shortenLocalBlacklistName(name),
++        addedAt: DateTime.fromMillisecondsSinceEpoch(addedAtMs ?? now),
++      ),
++    );
++  }
++  return List.unmodifiable(result);
++}
++
++List<LocalBlacklistEntry> _decodeLines(String source) {
++  final now = DateTime.now();
++  final seen = <String>{};
++  final result = <LocalBlacklistEntry>[];
++  final lines = source.split(RegExp(r'[\r\n]+'));
++  if (lines.length > localBlacklistMaximumEntries) {
++    throw const FormatException('名单条目过多');
++  }
++  for (final rawLine in lines) {
++    final line = rawLine.trim();
++    if (line.isEmpty) continue;
++    final match = RegExp(r'^(\d+)(?:[\s,，]+(.*))?$').firstMatch(line);
++    if (match == null) continue;
++    final uid = UserId.tryParse(match.group(1));
++    if (uid == null || !seen.add(uid.value)) continue;
++    result.add(
++      LocalBlacklistEntry(
++        uid: uid,
++        name: shortenLocalBlacklistName(match.group(2) ?? ''),
++        addedAt: now,
++      ),
++    );
++  }
++  return List.unmodifiable(result);
++}
+diff --git a/lib/features/local_blacklist/domain/local_blacklist_entry.dart b/lib/features/local_blacklist/domain/local_blacklist_entry.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..34a3371419c25324054f343a4058382bbac7cd78
+--- /dev/null
++++ b/lib/features/local_blacklist/domain/local_blacklist_entry.dart
+@@ -0,0 +1,21 @@
++import '../../../domain/user.dart';
++
++/// One uid kept in the on-device blacklist. Names are optional display labels.
++final class LocalBlacklistEntry {
++  const LocalBlacklistEntry({
++    required this.uid,
++    this.name = '',
++    required this.addedAt,
++  });
++
++  final UserId uid;
++  final String name;
++  final DateTime addedAt;
++
++  LocalBlacklistEntry copyWith({String? name, DateTime? addedAt}) =>
++      LocalBlacklistEntry(
++        uid: uid,
++        name: name ?? this.name,
++        addedAt: addedAt ?? this.addedAt,
++      );
++}
+diff --git a/lib/features/local_blacklist/domain/local_blacklist_repository.dart b/lib/features/local_blacklist/domain/local_blacklist_repository.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..1de52efb5facef11232c87ec23b212b7f8c4c38b
+--- /dev/null
++++ b/lib/features/local_blacklist/domain/local_blacklist_repository.dart
+@@ -0,0 +1,11 @@
++import '../../../domain/user.dart';
++import 'local_blacklist_entry.dart';
++
++abstract interface class LocalBlacklistRepository {
++  Future<List<LocalBlacklistEntry>> load();
++
++  /// Inserts new uids and updates existing rows atomically.
++  Future<void> upsertAll(Iterable<LocalBlacklistEntry> entries);
++
++  Future<void> remove(UserId uid);
++}
+diff --git a/lib/features/local_blacklist/domain/local_blocked_channel.dart b/lib/features/local_blacklist/domain/local_blocked_channel.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..d39b58a62d1063d3eea30df6c0224d4508fa48ae
+--- /dev/null
++++ b/lib/features/local_blacklist/domain/local_blocked_channel.dart
+@@ -0,0 +1,17 @@
++/// One Bilibili channel/topic (the App feed's `args.tid`/`args.tname`) blocked
++/// on this device. Channel IDs are stable and are the same identifiers used by
++/// Bilibili's "频道:xxx" ("不看频道") recommendation feedback.
++final class LocalBlockedChannel {
++  const LocalBlockedChannel({
++    required this.channelId,
++    required this.name,
++    required this.addedAt,
++  });
++
++  final String channelId;
++  final String name;
++  final DateTime addedAt;
++}
++
++const localBlockedChannelMaximumEntries = 200;
++const localBlockedChannelMaximumNameRunes = 100;
+diff --git a/lib/features/local_blacklist/domain/local_blocked_channel_repository.dart b/lib/features/local_blacklist/domain/local_blocked_channel_repository.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..ebcdb9453fd4b6dad7850a1f5845cf38ad9a8bcb
+--- /dev/null
++++ b/lib/features/local_blacklist/domain/local_blocked_channel_repository.dart
+@@ -0,0 +1,8 @@
++import 'local_blocked_channel.dart';
++
++/// Device-local storage for channels/topics the user does not want to see in
++/// Bilibili App recommendations.
++abstract interface class LocalBlockedChannelRepository {
++  Future<List<LocalBlockedChannel>> load();
++  Future<void> save(List<LocalBlockedChannel> entries);
++}
+diff --git a/lib/features/local_blacklist/domain/local_hidden_video.dart b/lib/features/local_blacklist/domain/local_hidden_video.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..6aa5626ea61e96ecd2db37877ffeb0750ab75c88
+--- /dev/null
++++ b/lib/features/local_blacklist/domain/local_hidden_video.dart
+@@ -0,0 +1,22 @@
++import '../../../domain/user.dart';
++
++/// One recommended video hidden on this device by the user.
++final class LocalHiddenVideo {
++  const LocalHiddenVideo({
++    required this.videoId,
++    required this.title,
++    required this.author,
++    required this.addedAt,
++    this.authorUid,
++  });
++
++  final String videoId;
++  final String title;
++  final String author;
++  final UserId? authorUid;
++  final DateTime addedAt;
++}
++
++const localHiddenVideoMaximumEntries = 500;
++const localHiddenVideoMaximumTitleRunes = 200;
++const localHiddenVideoMaximumAuthorRunes = 100;
+diff --git a/lib/features/local_blacklist/domain/local_hidden_video_repository.dart b/lib/features/local_blacklist/domain/local_hidden_video_repository.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..1f269718930009e6a426102f7420f565ad901e1e
+--- /dev/null
++++ b/lib/features/local_blacklist/domain/local_hidden_video_repository.dart
+@@ -0,0 +1,8 @@
++import 'local_hidden_video.dart';
++
++/// Device-local storage for recommended videos the user marked as not wanted.
++/// It is intentionally independent from the Bilibili account and its feedback.
++abstract interface class LocalHiddenVideoRepository {
++  Future<List<LocalHiddenVideo>> load();
++  Future<void> save(List<LocalHiddenVideo> entries);
++}
+diff --git a/lib/features/local_blacklist/presentation/local_blacklist_screen.dart b/lib/features/local_blacklist/presentation/local_blacklist_screen.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..3c16fc1477195451fb65fec1a67407433a253978
+--- /dev/null
++++ b/lib/features/local_blacklist/presentation/local_blacklist_screen.dart
+@@ -0,0 +1,371 @@
++import 'package:flutter/services.dart';
++import 'package:flutter_riverpod/flutter_riverpod.dart';
++import 'package:material_ui/material_ui.dart';
++
++import '../../../domain/user.dart';
++import '../../../shared/ui/app_dialog.dart';
++import '../../../shared/ui/app_notice.dart';
++import '../application/local_blacklist_controller.dart';
++import '../domain/local_blacklist_codec.dart';
++import '../domain/local_blacklist_entry.dart';
++
++/// On-device blacklist management. Works for guests and logged-in users; it
++/// never touches the Bilibili account blacklist.
++final class LocalBlacklistScreen extends ConsumerWidget {
++  const LocalBlacklistScreen({super.key});
++
++  Future<void> _add(BuildContext context, WidgetRef ref) async {
++    final result = await showAppDialog<({UserId uid, String name})>(
++      context: context,
++      builder: (_) => const _AddLocalBlacklistDialog(),
++    );
++    if (result == null || !context.mounted) return;
++    try {
++      await ref
++          .read(localBlacklistProvider.notifier)
++          .add(result.uid, name: result.name);
++      if (context.mounted) showAppNotice(context, '已加入本地黑名单');
++    } catch (_) {
++      if (context.mounted) showAppNotice(context, '保存本地黑名单失败，请重试');
++    }
++  }
++
++  Future<void> _import(BuildContext context, WidgetRef ref) async {
++    final entries = await showAppDialog<List<LocalBlacklistEntry>>(
++      context: context,
++      builder: (_) => const _ImportLocalBlacklistDialog(),
++    );
++    if (entries == null || !context.mounted) return;
++    try {
++      final count = await ref
++          .read(localBlacklistProvider.notifier)
++          .merge(entries);
++      if (context.mounted) showAppNotice(context, '已导入 $count 条');
++    } catch (_) {
++      if (context.mounted) showAppNotice(context, '导入本地黑名单失败，请重试');
++    }
++  }
++
++  Future<void> _export(BuildContext context, WidgetRef ref) async {
++    final state = ref.read(localBlacklistProvider).value;
++    if (state == null || state.isEmpty) {
++      showAppNotice(context, '本地黑名单为空，无需导出');
++      return;
++    }
++    final copied = await showAppDialog<bool>(
++      context: context,
++      builder: (_) => _LocalBlacklistExportDialog(
++        json: encodeLocalBlacklist(state.entries),
++      ),
++    );
++    if (copied == true && context.mounted) {
++      showAppNotice(context, '已复制本地黑名单 JSON，可作为备份保存');
++    }
++  }
++
++  Future<void> _remove(
++    BuildContext context,
++    WidgetRef ref,
++    LocalBlacklistEntry entry,
++  ) async {
++    final confirmed =
++        await showAppDialog<bool>(
++          context: context,
++          builder: (dialog) => AlertDialog(
++            title: const Text('移出本地黑名单'),
++            content: Text(
++              '将 UID ${entry.uid.value}${entry.name.isEmpty ? '' : '（${entry.name}）'} 移出本地黑名单？\n之后其推荐和评论会重新出现。',
++            ),
++            actions: [
++              TextButton(
++                onPressed: () => Navigator.pop(dialog),
++                child: const Text('取消'),
++              ),
++              FilledButton(
++                onPressed: () => Navigator.pop(dialog, true),
++                child: const Text('移出'),
++              ),
++            ],
++          ),
++        ) ??
++        false;
++    if (!confirmed || !context.mounted) return;
++    try {
++      await ref.read(localBlacklistProvider.notifier).remove(entry.uid);
++      if (context.mounted) showAppNotice(context, '已移出本地黑名单');
++    } catch (_) {
++      if (context.mounted) showAppNotice(context, '移出本地黑名单失败，请重试');
++    }
++  }
++
++  @override
++  Widget build(BuildContext context, WidgetRef ref) {
++    final value = ref.watch(localBlacklistProvider);
++    return Scaffold(
++      appBar: AppBar(
++        title: const Text('本地黑名单'),
++        actions: [
++          IconButton(
++            tooltip: '添加 UID',
++            icon: const Icon(Icons.person_add_alt_1_outlined),
++            onPressed: () => _add(context, ref),
++          ),
++        ],
++      ),
++      body: value.when(
++        loading: () => const Center(child: CircularProgressIndicator()),
++        error: (_, _) => Center(
++          child: Column(
++            mainAxisSize: MainAxisSize.min,
++            children: [
++              const Text('本地黑名单加载失败'),
++              TextButton(
++                onPressed: () => ref.invalidate(localBlacklistProvider),
++                child: const Text('重试'),
++              ),
++            ],
++          ),
++        ),
++        data: (state) => Column(
++          children: [
++            Padding(
++              padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
++              child: Text(
++                '共 ${state.length} 人 · 仅在本机生效，不占用 B 站账号黑名单名额',
++                style: Theme.of(context).textTheme.bodySmall,
++              ),
++            ),
++            Padding(
++              padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
++              child: Row(
++                children: [
++                  Expanded(
++                    child: OutlinedButton.icon(
++                      onPressed: () => _import(context, ref),
++                      icon: const Icon(Icons.download_outlined),
++                      label: const Text('导入'),
++                    ),
++                  ),
++                  const SizedBox(width: 8),
++                  Expanded(
++                    child: OutlinedButton.icon(
++                      onPressed: () => _export(context, ref),
++                      icon: const Icon(Icons.upload_outlined),
++                      label: const Text('导出'),
++                    ),
++                  ),
++                ],
++              ),
++            ),
++            const Divider(height: 1),
++            Expanded(
++              child: state.isEmpty
++                  ? const Center(
++                      child: Padding(
++                        padding: EdgeInsets.all(24),
++                        child: Text(
++                          '还没有拉黑任何人。\n可在视频卡片菜单或评论菜单里选择“本地拉黑”，也可以点右上角按 UID 添加。',
++                          textAlign: TextAlign.center,
++                        ),
++                      ),
++                    )
++                  : ListView.builder(
++                      itemCount: state.length,
++                      itemBuilder: (context, index) {
++                        final entry = state.entries[index];
++                        return ListTile(
++                          title: Text(
++                            entry.name.isEmpty
++                                ? 'UID ${entry.uid.value}'
++                                : entry.name,
++                          ),
++                          subtitle: entry.name.isEmpty
++                              ? null
++                              : Text('UID ${entry.uid.value}'),
++                          trailing: IconButton(
++                            tooltip: '移出本地黑名单',
++                            icon: const Icon(Icons.delete_outline),
++                            onPressed: () => _remove(context, ref, entry),
++                          ),
++                        );
++                      },
++                    ),
++            ),
++          ],
++        ),
++      ),
++    );
++  }
++}
++
++final class _AddLocalBlacklistDialog extends StatefulWidget {
++  const _AddLocalBlacklistDialog();
++
++  @override
++  State<_AddLocalBlacklistDialog> createState() =>
++      _AddLocalBlacklistDialogState();
++}
++
++final class _AddLocalBlacklistDialogState
++    extends State<_AddLocalBlacklistDialog> {
++  final _uid = TextEditingController();
++  final _name = TextEditingController();
++  String? _error;
++
++  @override
++  void dispose() {
++    _uid.dispose();
++    _name.dispose();
++    super.dispose();
++  }
++
++  void _submit() {
++    final uid = UserId.tryParse(_uid.text.trim());
++    if (uid == null) {
++      setState(() => _error = '请输入有效的数字 UID');
++      return;
++    }
++    Navigator.pop(context, (uid: uid, name: _name.text));
++  }
++
++  @override
++  Widget build(BuildContext context) => AlertDialog(
++    title: const Text('添加本地黑名单'),
++    content: SizedBox(
++      width: 360,
++      child: Column(
++        mainAxisSize: MainAxisSize.min,
++        children: [
++          TextField(
++            controller: _uid,
++            autofocus: true,
++            keyboardType: TextInputType.number,
++            decoration: InputDecoration(
++              labelText: 'UID（必填）',
++              errorText: _error,
++            ),
++          ),
++          const SizedBox(height: 12),
++          TextField(
++            controller: _name,
++            maxLength: localBlacklistMaximumNameRunes,
++            decoration: const InputDecoration(labelText: '昵称（可选）'),
++          ),
++        ],
++      ),
++    ),
++    actions: [
++      TextButton(
++        onPressed: () => Navigator.pop(context),
++        child: const Text('取消'),
++      ),
++      FilledButton(onPressed: _submit, child: const Text('添加')),
++    ],
++  );
++}
++
++final class _ImportLocalBlacklistDialog extends StatefulWidget {
++  const _ImportLocalBlacklistDialog();
++
++  @override
++  State<_ImportLocalBlacklistDialog> createState() =>
++      _ImportLocalBlacklistDialogState();
++}
++
++final class _ImportLocalBlacklistDialogState
++    extends State<_ImportLocalBlacklistDialog> {
++  final _text = TextEditingController();
++  String? _error;
++
++  @override
++  void dispose() {
++    _text.dispose();
++    super.dispose();
++  }
++
++  void _submit() {
++    try {
++      final entries = decodeLocalBlacklist(_text.text);
++      if (entries.isEmpty) {
++        setState(() => _error = '没有找到有效的 UID');
++        return;
++      }
++      Navigator.pop(context, entries);
++    } on FormatException catch (error) {
++      setState(() => _error = error.message.toString());
++    }
++  }
++
++  @override
++  Widget build(BuildContext context) => AlertDialog(
++    title: const Text('导入本地黑名单'),
++    content: SizedBox(
++      width: 420,
++      child: Column(
++        mainAxisSize: MainAxisSize.min,
++        crossAxisAlignment: CrossAxisAlignment.start,
++        children: [
++          const Text('粘贴导出的 JSON；或每行一个 UID，可在 UID 后空格加昵称。'),
++          const SizedBox(height: 12),
++          SizedBox(
++            height: 180,
++            child: TextField(
++              controller: _text,
++              autofocus: true,
++              maxLines: null,
++              expands: true,
++              textAlignVertical: TextAlignVertical.top,
++              decoration: InputDecoration(
++                border: const OutlineInputBorder(),
++                hintText: '{"format":"bilisail-local-blacklist", ...}\n或\n12345678 昵称',
++                errorText: _error,
++                errorMaxLines: 3,
++              ),
++            ),
++          ),
++        ],
++      ),
++    ),
++    actions: [
++      TextButton(
++        onPressed: () => Navigator.pop(context),
++        child: const Text('取消'),
++      ),
++      FilledButton(onPressed: _submit, child: const Text('导入')),
++    ],
++  );
++}
++
++final class _LocalBlacklistExportDialog extends StatelessWidget {
++  const _LocalBlacklistExportDialog({required this.json});
++
++  final String json;
++
++  @override
++  Widget build(BuildContext context) => AlertDialog(
++    title: const Text('导出本地黑名单'),
++    content: SizedBox(
++      width: 460,
++      child: ConstrainedBox(
++        constraints: const BoxConstraints(maxHeight: 320),
++        child: SingleChildScrollView(
++          child: SelectableText(json, style: const TextStyle(fontSize: 12)),
++        ),
++      ),
++    ),
++    actions: [
++      TextButton(
++        onPressed: () => Navigator.pop(context),
++        child: const Text('关闭'),
++      ),
++      FilledButton.icon(
++        onPressed: () async {
++          await Clipboard.setData(ClipboardData(text: json));
++          if (context.mounted) Navigator.pop(context, true);
++        },
++        icon: const Icon(Icons.copy_all_outlined),
++        label: const Text('复制全部'),
++      ),
++    ],
++  );
++}
+diff --git a/lib/features/local_blacklist/presentation/local_blacklist_settings_tile.dart b/lib/features/local_blacklist/presentation/local_blacklist_settings_tile.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..6d61a67c78352c72972407423630ffeb880d4208
+--- /dev/null
++++ b/lib/features/local_blacklist/presentation/local_blacklist_settings_tile.dart
+@@ -0,0 +1,30 @@
++import 'package:flutter_riverpod/flutter_riverpod.dart';
++import 'package:material_ui/material_ui.dart';
++
++import 'local_blacklist_screen.dart';
++
++/// Settings entry. It does not read the list until the page is opened, so
++/// settings tests and screens that only render the tile need no repository.
++final class LocalBlacklistSettingsTile extends StatelessWidget {
++  const LocalBlacklistSettingsTile({super.key});
++
++  @override
++  Widget build(BuildContext context) => ListTile(
++    contentPadding: EdgeInsets.zero,
++    leading: const Icon(Icons.block),
++    title: const Text('本地黑名单'),
++    subtitle: const Text('仅在本机隐藏首页推荐、相关推荐和评论区中的指定 UP 主，不影响 B 站账号黑名单；支持导入/导出备份'),
++    trailing: const Icon(Icons.chevron_right),
++    onTap: () {
++      final container = ProviderScope.containerOf(context, listen: false);
++      Navigator.of(context).push(
++        MaterialPageRoute<void>(
++          builder: (_) => UncontrolledProviderScope(
++            container: container,
++            child: const LocalBlacklistScreen(),
++          ),
++        ),
++      );
++    },
++  );
++}
+diff --git a/lib/features/local_blacklist/presentation/local_blocked_channels_screen.dart b/lib/features/local_blacklist/presentation/local_blocked_channels_screen.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..16a3a15d2fb84752c43c626ea4590b846edb53da
+--- /dev/null
++++ b/lib/features/local_blacklist/presentation/local_blocked_channels_screen.dart
+@@ -0,0 +1,145 @@
++import 'package:flutter_riverpod/flutter_riverpod.dart';
++import 'package:material_ui/material_ui.dart';
++
++import '../../../shared/ui/app_dialog.dart';
++import '../../../shared/ui/app_notice.dart';
++import '../application/local_blocked_channels_controller.dart';
++import '../domain/local_blocked_channel.dart';
++
++/// Management screen for Bilibili channels/topics blocked locally.
++final class LocalBlockedChannelsScreen extends ConsumerWidget {
++  const LocalBlockedChannelsScreen({super.key});
++
++  Future<void> _remove(
++    BuildContext context,
++    WidgetRef ref,
++    LocalBlockedChannel entry,
++  ) async {
++    try {
++      await ref
++          .read(localBlockedChannelsProvider.notifier)
++          .remove(entry.channelId);
++      if (context.mounted) showAppNotice(context, '已取消屏蔽该频道/话题');
++    } catch (_) {
++      if (context.mounted) showAppNotice(context, '取消屏蔽失败，请重试');
++    }
++  }
++
++  Future<void> _clear(BuildContext context, WidgetRef ref) async {
++    final confirmed =
++        await showAppDialog<bool>(
++          context: context,
++          builder: (dialog) => AlertDialog(
++            title: const Text('清空本地屏蔽频道/话题'),
++            content: const Text(
++              '清空后这些频道/话题的视频可能再次出现在 App 推荐里。仅清除本机的屏蔽记录，不会撤销已提交给 B 站的反馈。',
++            ),
++            actions: [
++              TextButton(
++                onPressed: () => Navigator.pop(dialog),
++                child: const Text('取消'),
++              ),
++              FilledButton(
++                onPressed: () => Navigator.pop(dialog, true),
++                child: const Text('清空'),
++              ),
++            ],
++          ),
++        ) ??
++        false;
++    if (!confirmed || !context.mounted) return;
++    try {
++      await ref.read(localBlockedChannelsProvider.notifier).clear();
++      if (context.mounted) showAppNotice(context, '已清空本地屏蔽频道/话题');
++    } catch (_) {
++      if (context.mounted) showAppNotice(context, '清空失败，请重试');
++    }
++  }
++
++  @override
++  Widget build(BuildContext context, WidgetRef ref) {
++    final value = ref.watch(localBlockedChannelsProvider);
++    final count = value.value?.length ?? 0;
++    return Scaffold(
++      appBar: AppBar(
++        title: const Text('本地屏蔽频道/话题'),
++        actions: [
++          if (count > 0)
++            IconButton(
++              tooltip: '清空',
++              icon: const Icon(Icons.delete_sweep_outlined),
++              onPressed: () => _clear(context, ref),
++            ),
++        ],
++      ),
++      body: value.when(
++        loading: () => const Center(child: CircularProgressIndicator()),
++        error: (_, _) => Center(
++          child: Column(
++            mainAxisSize: MainAxisSize.min,
++            children: [
++              const Text('本地屏蔽频道/话题加载失败'),
++              TextButton(
++                onPressed: () => ref.invalidate(localBlockedChannelsProvider),
++                child: const Text('重试'),
++              ),
++            ],
++          ),
++        ),
++        data: (state) => Column(
++          children: [
++            Padding(
++              padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
++              child: Text(
++                '共 ${state.length} 个 · 仅在本机隐藏推荐流中的同频道/话题视频，不影响 B 站账号',
++                style: Theme.of(context).textTheme.bodySmall,
++              ),
++            ),
++            const Divider(height: 1),
++            Expanded(
++              child: state.isEmpty
++                  ? const Center(
++                      child: Padding(
++                        padding: EdgeInsets.all(24),
++                        child: Text(
++                          '还没有屏蔽的频道/话题。\n在推荐卡片的菜单里点“本地屏蔽此频道/话题”后，会记录在这里，并隐藏同一频道/话题的推荐视频。',
++                          textAlign: TextAlign.center,
++                        ),
++                      ),
++                    )
++                  : ListView.builder(
++                      itemCount: state.length,
++                      itemBuilder: (context, index) {
++                        final entry = state.entries[index];
++                        return ListTile(
++                          title: Text(
++                            entry.name,
++                            maxLines: 2,
++                            overflow: TextOverflow.ellipsis,
++                          ),
++                          subtitle: Text(
++                            '频道/话题 ID ${entry.channelId} · 屏蔽于 ${_date(entry.addedAt)}',
++                            maxLines: 1,
++                            overflow: TextOverflow.ellipsis,
++                          ),
++                          trailing: IconButton(
++                            tooltip: '取消屏蔽',
++                            icon: const Icon(Icons.close),
++                            onPressed: () => _remove(context, ref, entry),
++                          ),
++                        );
++                      },
++                    ),
++            ),
++          ],
++        ),
++      ),
++    );
++  }
++
++  static String _date(DateTime value) {
++    String two(int number) => number.toString().padLeft(2, '0');
++    return '${value.year}-${two(value.month)}-${two(value.day)} '
++        '${two(value.hour)}:${two(value.minute)}';
++  }
++}
+diff --git a/lib/features/local_blacklist/presentation/local_blocked_channels_settings_tile.dart b/lib/features/local_blacklist/presentation/local_blocked_channels_settings_tile.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..3023cffc27901f7a3e16ebdfc6911330cc332e11
+--- /dev/null
++++ b/lib/features/local_blacklist/presentation/local_blocked_channels_settings_tile.dart
+@@ -0,0 +1,29 @@
++import 'package:flutter_riverpod/flutter_riverpod.dart';
++import 'package:material_ui/material_ui.dart';
++
++import 'local_blocked_channels_screen.dart';
++
++/// Settings entry for channels/topics blocked locally from App recommendations.
++final class LocalBlockedChannelsSettingsTile extends StatelessWidget {
++  const LocalBlockedChannelsSettingsTile({super.key});
++
++  @override
++  Widget build(BuildContext context) => ListTile(
++    contentPadding: EdgeInsets.zero,
++    leading: const Icon(Icons.tag_outlined),
++    title: const Text('本地屏蔽频道/话题'),
++    subtitle: const Text('在 App/桌面/Web 推荐卡片里屏蔽过的频道或话题，只在本机隐藏；可随时移出恢复'),
++    trailing: const Icon(Icons.chevron_right),
++    onTap: () {
++      final container = ProviderScope.containerOf(context, listen: false);
++      Navigator.of(context).push(
++        MaterialPageRoute<void>(
++          builder: (_) => UncontrolledProviderScope(
++            container: container,
++            child: const LocalBlockedChannelsScreen(),
++          ),
++        ),
++      );
++    },
++  );
++}
+diff --git a/lib/features/local_blacklist/presentation/local_hidden_videos_screen.dart b/lib/features/local_blacklist/presentation/local_hidden_videos_screen.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..d80496a3496c6662b4bddc9275dc55d2a1df7fc2
+--- /dev/null
++++ b/lib/features/local_blacklist/presentation/local_hidden_videos_screen.dart
+@@ -0,0 +1,146 @@
++import 'package:flutter_riverpod/flutter_riverpod.dart';
++import 'package:material_ui/material_ui.dart';
++
++import '../../../shared/ui/app_dialog.dart';
++import '../../../shared/ui/app_notice.dart';
++import '../application/local_hidden_videos_controller.dart';
++import '../domain/local_hidden_video.dart';
++
++/// Management screen for videos hidden by local "not interested" actions.
++final class LocalHiddenVideosScreen extends ConsumerWidget {
++  const LocalHiddenVideosScreen({super.key});
++
++  Future<void> _remove(
++    BuildContext context,
++    WidgetRef ref,
++    LocalHiddenVideo entry,
++  ) async {
++    try {
++      await ref.read(localHiddenVideosProvider.notifier).remove(entry.videoId);
++      if (context.mounted) showAppNotice(context, '已取消隐藏该视频');
++    } catch (_) {
++      if (context.mounted) showAppNotice(context, '取消隐藏失败，请重试');
++    }
++  }
++
++  Future<void> _clear(BuildContext context, WidgetRef ref) async {
++    final confirmed =
++        await showAppDialog<bool>(
++          context: context,
++          builder: (dialog) => AlertDialog(
++            title: const Text('清空本地不感兴趣'),
++            content: const Text(
++              '清空后这些视频可能再次出现在推荐里。仅清除本机的隐藏记录，不会撤销已提交给 B 站的反馈。',
++            ),
++            actions: [
++              TextButton(
++                onPressed: () => Navigator.pop(dialog),
++                child: const Text('取消'),
++              ),
++              FilledButton(
++                onPressed: () => Navigator.pop(dialog, true),
++                child: const Text('清空'),
++              ),
++            ],
++          ),
++        ) ??
++        false;
++    if (!confirmed || !context.mounted) return;
++    try {
++      await ref.read(localHiddenVideosProvider.notifier).clear();
++      if (context.mounted) showAppNotice(context, '已清空本地不感兴趣');
++    } catch (_) {
++      if (context.mounted) showAppNotice(context, '清空失败，请重试');
++    }
++  }
++
++  @override
++  Widget build(BuildContext context, WidgetRef ref) {
++    final value = ref.watch(localHiddenVideosProvider);
++    final count = value.value?.length ?? 0;
++    return Scaffold(
++      appBar: AppBar(
++        title: const Text('本地不感兴趣'),
++        actions: [
++          if (count > 0)
++            IconButton(
++              tooltip: '清空',
++              icon: const Icon(Icons.delete_sweep_outlined),
++              onPressed: () => _clear(context, ref),
++            ),
++        ],
++      ),
++      body: value.when(
++        loading: () => const Center(child: CircularProgressIndicator()),
++        error: (_, _) => Center(
++          child: Column(
++            mainAxisSize: MainAxisSize.min,
++            children: [
++              const Text('本地不感兴趣加载失败'),
++              TextButton(
++                onPressed: () => ref.invalidate(localHiddenVideosProvider),
++                child: const Text('重试'),
++              ),
++            ],
++          ),
++        ),
++        data: (state) => Column(
++          children: [
++            Padding(
++              padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
++              child: Text(
++                '共 ${state.length} 个 · 仅在本机隐藏，不会取消已提交给 B 站的反馈',
++                style: Theme.of(context).textTheme.bodySmall,
++              ),
++            ),
++            const Divider(height: 1),
++            Expanded(
++              child: state.isEmpty
++                  ? const Center(
++                      child: Padding(
++                        padding: EdgeInsets.all(24),
++                        child: Text(
++                          '还没有隐藏的视频。\n在首页推荐的卡片菜单里点“不感兴趣”后，视频会记录在这里，并从本机推荐中隐藏。',
++                          textAlign: TextAlign.center,
++                        ),
++                      ),
++                    )
++                  : ListView.builder(
++                      itemCount: state.length,
++                      itemBuilder: (context, index) {
++                        final entry = state.entries[index];
++                        final author = entry.author.isEmpty
++                            ? '未知 UP 主'
++                            : entry.author;
++                        return ListTile(
++                          title: Text(
++                            entry.title.isEmpty ? entry.videoId : entry.title,
++                            maxLines: 2,
++                            overflow: TextOverflow.ellipsis,
++                          ),
++                          subtitle: Text(
++                            '$author · 隐藏于 ${_date(entry.addedAt)}',
++                            maxLines: 1,
++                            overflow: TextOverflow.ellipsis,
++                          ),
++                          trailing: IconButton(
++                            tooltip: '取消隐藏',
++                            icon: const Icon(Icons.close),
++                            onPressed: () => _remove(context, ref, entry),
++                          ),
++                        );
++                      },
++                    ),
++            ),
++          ],
++        ),
++      ),
++    );
++  }
++
++  static String _date(DateTime value) {
++    String two(int number) => number.toString().padLeft(2, '0');
++    return '${value.year}-${two(value.month)}-${two(value.day)} '
++        '${two(value.hour)}:${two(value.minute)}';
++  }
++}
+diff --git a/lib/features/local_blacklist/presentation/local_hidden_videos_settings_tile.dart b/lib/features/local_blacklist/presentation/local_hidden_videos_settings_tile.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..86092274d050c90b191316ba07d0291b79ef87be
+--- /dev/null
++++ b/lib/features/local_blacklist/presentation/local_hidden_videos_settings_tile.dart
+@@ -0,0 +1,29 @@
++import 'package:flutter_riverpod/flutter_riverpod.dart';
++import 'package:material_ui/material_ui.dart';
++
++import 'local_hidden_videos_screen.dart';
++
++/// Settings entry for videos hidden by the local "not interested" action.
++final class LocalHiddenVideosSettingsTile extends StatelessWidget {
++  const LocalHiddenVideosSettingsTile({super.key});
++
++  @override
++  Widget build(BuildContext context) => ListTile(
++    contentPadding: EdgeInsets.zero,
++    leading: const Icon(Icons.visibility_off_outlined),
++    title: const Text('本地不感兴趣'),
++    subtitle: const Text('在首页推荐点过“不感兴趣”的视频只在本机隐藏，不再依赖 B 站反馈生效；可随时移出恢复'),
++    trailing: const Icon(Icons.chevron_right),
++    onTap: () {
++      final container = ProviderScope.containerOf(context, listen: false);
++      Navigator.of(context).push(
++        MaterialPageRoute<void>(
++          builder: (_) => UncontrolledProviderScope(
++            container: container,
++            child: const LocalHiddenVideosScreen(),
++          ),
++        ),
++      );
++    },
++  );
++}
+diff --git a/lib/features/profile/presentation/profile_header.dart b/lib/features/profile/presentation/profile_header.dart
+index 649e3f3a85d7af7062dcc92f58f610bcb97a8cd9..f21e551e84ce5bad638b6a3c966b99fff88fd9dd 100644
+--- a/lib/features/profile/presentation/profile_header.dart
++++ b/lib/features/profile/presentation/profile_header.dart
+@@ -34,8 +34,11 @@ class ProfileHeader extends StatefulWidget {
+     this.onBack,
+     this.onBlock,
+     this.onReport,
++    this.onLocalBlock,
+     this.blocked,
+     this.blockBusy = false,
++    this.localBlocked = false,
++    this.localBlockBusy = false,
+   });
+ 
+   final UserProfile profile;
+@@ -53,9 +56,10 @@ class ProfileHeader extends StatefulWidget {
+       onRefresh,
+       onBack,
+       onBlock,
+-      onReport;
++      onReport,
++      onLocalBlock;
+   final bool? blocked;
+-  final bool blockBusy;
++  final bool blockBusy, localBlocked, localBlockBusy;
+   final Widget? followAction, messageAction;
+ 
+   @override
+@@ -410,6 +414,7 @@ class _ProfileHeaderState extends State<ProfileHeader> {
+                               'web' => onOpenWebsite?.call(),
+                               'refresh' => onRefresh?.call(),
+                               'block' => widget.onBlock?.call(),
++                              'localBlock' => widget.onLocalBlock?.call(),
+                               'report' => widget.onReport?.call(),
+                               _ => null,
+                             },
+@@ -430,6 +435,19 @@ class _ProfileHeaderState extends State<ProfileHeader> {
+                                         : '刷新黑名单状态',
+                                   ),
+                                 ),
++                                PopupMenuItem(
++                                  value: 'localBlock',
++                                  enabled:
++                                      widget.onLocalBlock != null &&
++                                      !widget.localBlockBusy,
++                                  child: Text(
++                                    widget.localBlockBusy
++                                        ? '正在保存本地黑名单…'
++                                        : widget.localBlocked
++                                        ? '移出本地黑名单'
++                                        : '本地拉黑此用户',
++                                  ),
++                                ),
+                                 PopupMenuItem(
+                                   value: 'report',
+                                   enabled: widget.onReport != null,
+diff --git a/lib/features/profile/presentation/profile_screen.dart b/lib/features/profile/presentation/profile_screen.dart
+index fdb2689f95ce0225fae258f0d192d6d7e797309a..3e2c0b0add1d8177a59f91583b6c02326eb07bf4 100644
+--- a/lib/features/profile/presentation/profile_screen.dart
++++ b/lib/features/profile/presentation/profile_screen.dart
+@@ -30,6 +30,7 @@ import '../../../shared/ui/scroll_collapsing_header.dart';
+ import '../../../shared/ui/user_follow_button.dart';
+ import '../../../shared/ui/workspace_link.dart';
+ import '../../auth/application/auth_controller.dart';
++import '../../local_blacklist/application/local_blacklist_controller.dart';
+ import 'profile_header.dart';
+ import 'profile_details_dialog.dart';
+ import 'profile_report_dialog.dart';
+@@ -75,6 +76,7 @@ class ProfileScreen extends ConsumerStatefulWidget {
+ 
+ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
+   RequestCancellation? _reportCancellation;
++  bool _localBlockBusy = false;
+   late final _pagingProgress = TabPagingProgress(
+     widget.initialSection.index.toDouble(),
+   );
+@@ -180,6 +182,54 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
+     await ref.read(provider.notifier).setBlocked(blocked);
+   }
+ 
++  Future<void> _localBlock() async {
++    if (_localBlockBusy) return;
++    final id = widget.id;
++    final profile = ref.read(profileControllerProvider(id)).profile;
++    final name = profile?.name ?? '';
++    final currentlyBlocked = ref.read(localBlacklistUidsProvider).contains(id);
++    final confirmed = await showAppDialog<bool>(
++      context: context,
++      builder: (dialog) => AlertDialog(
++        title: Text(currentlyBlocked ? '移出本地黑名单' : '本地拉黑此用户'),
++        scrollable: true,
++        content: Text(
++          currentlyBlocked
++              ? '将 ${name.isEmpty ? 'UID ${id.value}' : name} 移出本地黑名单？\n\n其在推荐、评论和搜索结果中会重新出现。'
++              : '将 ${name.isEmpty ? 'UID ${id.value}' : name}（UID ${id.value}）加入本地黑名单？\n\n仅在这台设备上隐藏该用户的推荐、评论和搜索结果，不影响 B 站账号黑名单。',
++        ),
++        actions: [
++          TextButton(
++            autofocus: TelevisionScope.active(dialog),
++            onPressed: () => Navigator.pop(dialog, false),
++            child: const Text('取消'),
++          ),
++          FilledButton(
++            onPressed: () => Navigator.pop(dialog, true),
++            child: const Text('确认'),
++          ),
++        ],
++      ),
++    );
++    if (!mounted || confirmed != true || widget.id != id) return;
++    setState(() => _localBlockBusy = true);
++    try {
++      final notifier = ref.read(localBlacklistProvider.notifier);
++      if (currentlyBlocked) {
++        await notifier.remove(id);
++      } else {
++        await notifier.add(id, name: name);
++      }
++      if (mounted) {
++        showAppNotice(context, currentlyBlocked ? '已移出本地黑名单' : '已加入本地黑名单');
++      }
++    } catch (_) {
++      if (mounted) showAppNotice(context, '保存本地黑名单失败，请重试');
++    } finally {
++      if (mounted) setState(() => _localBlockBusy = false);
++    }
++  }
++
+   @override
+   void dispose() {
+     _reportCancellation?.cancel();
+@@ -248,6 +298,9 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
+       authControllerProvider.select((state) => (state.mid, state.isSignedIn)),
+     );
+     final isSelf = widget.isSelf || accountMid == widget.id.value;
++    final localBlocked = ref
++        .watch(localBlacklistUidsProvider)
++        .contains(widget.id);
+     final actions = isSelf || !signedIn
+         ? const ProfileActionsState()
+         : ref.watch(actionsProvider);
+@@ -327,6 +380,9 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
+                         blocked: signedIn ? actions.blocked : false,
+                         blockBusy: actions.busy,
+                         onBlock: _block,
++                        onLocalBlock: isSelf ? null : _localBlock,
++                        localBlocked: localBlocked,
++                        localBlockBusy: _localBlockBusy,
+                         onReport: () => _report(p),
+                         details: details,
+                         onOpenAvatar: switch (p.avatarUrl) {
+diff --git a/lib/features/search/application/search_controller.dart b/lib/features/search/application/search_controller.dart
+index 440ed32eab5ea579f048d7d4ec1f299a97752dff..5c6170efd80320fa8601bdc56c4758bd165e69ab 100644
+--- a/lib/features/search/application/search_controller.dart
++++ b/lib/features/search/application/search_controller.dart
+@@ -2,6 +2,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
+ 
+ import '../../../domain/app_failure.dart';
+ import '../../../domain/request_cancellation.dart';
++import '../../../domain/user.dart';
++import '../../local_blacklist/application/local_blacklist_controller.dart';
+ import '../domain/search_repository.dart';
+ import '../domain/search_result.dart';
+ 
+@@ -102,9 +104,16 @@ final class SearchState {
+ final class SearchController extends Notifier<SearchState> {
+   int _generation = 0, _page = 0;
+   RequestCancellation? _cancellation;
++  List<SearchEntry> _rawItems = const [];
++  Set<UserId> _blockedUids = const {};
+ 
+   @override
+   SearchState build() {
++    _blockedUids = ref.read(localBlacklistUidsProvider);
++    ref.listen(localBlacklistUidsProvider, (_, next) {
++      _blockedUids = next;
++      _applyBlacklist();
++    });
+     ref.onDispose(() {
+       _generation++;
+       _cancellation?.cancel();
+@@ -112,6 +121,28 @@ final class SearchController extends Notifier<SearchState> {
+     return const SearchState();
+   }
+ 
++  bool _isBlocked(SearchEntry entry) {
++    final UserId? ownerId = switch (entry) {
++      SearchVideoEntry(:final video) => video.authorId,
++      SearchUserEntry(:final id) => id,
++      SearchLiveEntry(:final authorId) => authorId,
++      SearchArticleEntry(:final authorId) => authorId,
++      SearchMediaEntry() => null,
++    };
++    return ownerId != null && _blockedUids.contains(ownerId);
++  }
++
++  List<SearchEntry> _filtered(Iterable<SearchEntry> items) => List.unmodifiable(
++    _blockedUids.isEmpty ? items : items.where((entry) => !_isBlocked(entry)),
++  );
++
++  /// Re-derive visible entries from the retained raw pages so removing a uid
++  /// brings results back without another network request.
++  void _applyBlacklist() {
++    if (state.query.isEmpty || state.items.asData == null) return;
++    state = state.copyWith(items: AsyncData(_filtered(_rawItems)));
++  }
++
+   Future<void> search(String input) => _reload(
+     state.copyWith(
+       query: input.trim(),
+@@ -252,6 +283,7 @@ final class SearchController extends Notifier<SearchState> {
+     final generation = ++_generation;
+     _cancellation?.cancel();
+     _page = 0;
++    _rawItems = const [];
+     if (request.query.isEmpty) {
+       state = const SearchState();
+       return;
+@@ -265,20 +297,40 @@ final class SearchController extends Notifier<SearchState> {
+       clearPageError: true,
+     );
+     try {
+-      final result = await _request(request, 1, cancellation);
+-      if (!ref.mounted ||
+-          generation != _generation ||
+-          cancellation.isCancelled) {
+-        return;
++      var page = 1;
++      var raw = <SearchEntry>[];
++      SearchPage result;
++      var attempts = 0;
++      // A page can be fully hidden by the local blacklist. Keep fetching a
++      // bounded number of pages so the list does not appear empty or stuck.
++      while (true) {
++        result = await _request(request, page, cancellation);
++        if (!ref.mounted ||
++            generation != _generation ||
++            cancellation.isCancelled) {
++          return;
++        }
++        raw = _unique([...raw, ...result.items]);
++        attempts++;
++        final hadBlocked = result.items.any(_isBlocked);
++        if (!result.hasMore ||
++            _filtered(raw).isNotEmpty ||
++            !hadBlocked ||
++            attempts >= 5) {
++          break;
++        }
++        page++;
+       }
+-      _page = 1;
++      _rawItems = raw;
++      _page = page;
+       state = state.copyWith(
+-        items: AsyncData(_unique(result.items)),
++        items: AsyncData(_filtered(raw)),
+         counts: _categoryCounts(request, result),
+         hasMore: result.hasMore,
+       );
+     } catch (error, stackTrace) {
+       if (!ref.mounted || generation != _generation) return;
++      _rawItems = const [];
+       if (_cancelled(error)) {
+         state = state.copyWith(items: const AsyncData([]));
+         return;
+@@ -301,18 +353,39 @@ final class SearchController extends Notifier<SearchState> {
+     final request = state;
+     state = state.copyWith(loadingMore: true, clearPageError: true);
+     try {
+-      final result = await _request(request, _page + 1, cancellation);
+-      if (!ref.mounted ||
+-          generation != _generation ||
+-          cancellation.isCancelled) {
+-        return;
++      var page = _page;
++      var raw = _rawItems;
++      final rawBefore = raw.length;
++      SearchPage result;
++      var attempts = 0;
++      while (true) {
++        result = await _request(request, page + 1, cancellation);
++        if (!ref.mounted ||
++            generation != _generation ||
++            cancellation.isCancelled) {
++          return;
++        }
++        page++;
++        final previousRaw = raw.length;
++        raw = _unique([...raw, ...result.items]);
++        attempts++;
++        final hadBlocked = result.items.any(_isBlocked);
++        final added = raw.length > previousRaw;
++        if (!result.hasMore ||
++            _filtered(raw).length > current.length ||
++            !hadBlocked ||
++            !added ||
++            attempts >= 5) {
++          break;
++        }
+       }
+-      _page++;
+-      final merged = _unique([...current, ...result.items]);
++      _rawItems = raw;
++      _page = page;
++      final merged = _filtered(raw);
+       state = state.copyWith(
+         items: AsyncData(merged),
+         // A repeated/empty page must not trigger an endless scroll-load loop.
+-        hasMore: result.hasMore && merged.length > current.length,
++        hasMore: result.hasMore && raw.length > rawBefore,
+         counts: _categoryCounts(request, result),
+         loadingMore: false,
+       );
+diff --git a/lib/features/settings/data/github_update_repository.dart b/lib/features/settings/data/github_update_repository.dart
+index a50d971f14ddfd86db7fbf2c2b16784399c73ef9..bfd953967f840952ded556d6c5a8abf2138103cb 100644
+--- a/lib/features/settings/data/github_update_repository.dart
++++ b/lib/features/settings/data/github_update_repository.dart
+@@ -3,6 +3,7 @@ import 'dart:convert';
+ import 'dart:io';
+ 
+ import '../../../domain/app_failure.dart';
++import '../../../domain/app_update_repository.dart';
+ import '../../../domain/request_cancellation.dart';
+ import '../domain/app_update.dart';
+ 
+@@ -123,8 +124,13 @@ final class GitHubUpdateRepository implements AppUpdateRepository {
+     bool includePrereleases = false,
+     String metadataMirror = '',
+     UpdateTarget? target,
++    String? repositoryPath,
+   }) {
+     try {
++      final repository = repositoryPath ?? appUpdateRepositoryPath;
++      if (!isAppUpdateRepositoryPath(repository)) {
++        throw const FormatException();
++      }
+       if (utf8.encode(body).length > maxResponseBytes) {
+         throw const FormatException();
+       }
+@@ -162,8 +168,7 @@ final class GitHubUpdateRepository implements AppUpdateRepository {
+             url.hasQuery ||
+             url.hasFragment ||
+             url.pathSegments.length != 5 ||
+-            url.pathSegments.take(4).join('/') !=
+-                'CKopoer/BiliSail/releases/tag' ||
++            url.pathSegments.take(4).join('/') != '$repository/releases/tag' ||
+             url.pathSegments.last != tag) {
+           throw const FormatException();
+         }
+@@ -173,7 +178,7 @@ final class GitHubUpdateRepository implements AppUpdateRepository {
+         var assets = const <UpdateAsset>[];
+         if (target != null) {
+           try {
+-            assets = _packages(item, tag, version, target);
++            assets = _packages(item, tag, version, target, repository);
+           } on FormatException {
+             if (invalidAsset == null || version.compareTo(invalidAsset) > 0) {
+               invalidAsset = version;
+@@ -230,6 +235,7 @@ final class GitHubUpdateRepository implements AppUpdateRepository {
+     String tag,
+     AppVersion version,
+     UpdateTarget target,
++    String repository,
+   ) {
+     final raw = item['assets'];
+     final releaseId = item['id'];
+@@ -250,7 +256,7 @@ final class GitHubUpdateRepository implements AppUpdateRepository {
+       final size = asset['size'];
+       final hash = asset['digest'];
+       final url =
+-          'https://github.com/CKopoer/BiliSail/releases/download/${Uri.encodeComponent(tag)}/${Uri.encodeComponent(name)}';
++          'https://github.com/$repository/releases/download/${Uri.encodeComponent(tag)}/${Uri.encodeComponent(name)}';
+       if (id is! int ||
+           id <= 0 ||
+           size is! int ||
+diff --git a/lib/features/settings/domain/app_update.dart b/lib/features/settings/domain/app_update.dart
+index 6f57a5986d1dfca00437350fe2c67598d66ea999..58c95cc96adb98f6ca550a1d697787387306dccf 100644
+--- a/lib/features/settings/domain/app_update.dart
++++ b/lib/features/settings/domain/app_update.dart
+@@ -1,15 +1,22 @@
+ import '../../../domain/app_failure.dart';
++import '../../../domain/app_update_repository.dart';
+ import '../../../domain/request_cancellation.dart';
+ import '../../../domain/update_package.dart';
+ 
+ export '../../../domain/update_package.dart';
+ 
+ final class AppUpdateLinks {
+-  static final repository = Uri.https('github.com', '/CKopoer/BiliSail');
+-  static final releases = Uri.https('github.com', '/CKopoer/BiliSail/releases');
++  static final repository = Uri.https(
++    'github.com',
++    '/$appUpdateRepositoryPath',
++  );
++  static final releases = Uri.https(
++    'github.com',
++    '/$appUpdateRepositoryPath/releases',
++  );
+   static final releaseApi = Uri.https(
+     'api.github.com',
+-    '/repos/CKopoer/BiliSail/releases',
++    '/repos/$appUpdateRepositoryPath/releases',
+     {'per_page': '100'},
+   );
+ 
+diff --git a/lib/features/settings/presentation/recommendation_settings_section.dart b/lib/features/settings/presentation/recommendation_settings_section.dart
+index afb6e027c9af9e7a920b4bf10222205e0199a0ac..fe1b132a844831ea7af2a37141a3616e8bbecdaf 100644
+--- a/lib/features/settings/presentation/recommendation_settings_section.dart
++++ b/lib/features/settings/presentation/recommendation_settings_section.dart
+@@ -6,6 +6,9 @@ import '../../../shared/ui/app_dialog.dart';
+ import '../../../shared/ui/app_notice.dart';
+ import '../../../shared/ui/settings_group.dart';
+ import '../../../shared/ui/television_form_field.dart';
++import '../../local_blacklist/presentation/local_blacklist_settings_tile.dart';
++import '../../local_blacklist/presentation/local_hidden_videos_settings_tile.dart';
++import '../../local_blacklist/presentation/local_blocked_channels_settings_tile.dart';
+ 
+ final class RecommendationSettingsSection extends StatefulWidget {
+   const RecommendationSettingsSection({
+@@ -122,6 +125,11 @@ final class _RecommendationSettingsSectionState
+     return Column(
+       crossAxisAlignment: CrossAxisAlignment.stretch,
+       children: [
++        const SettingsGroup('本地黑名单', [
++          LocalBlacklistSettingsTile(),
++          LocalHiddenVideosSettingsTile(),
++          LocalBlockedChannelsSettingsTile(),
++        ]),
+         SettingsGroup('推荐与精选', [
+           SettingChoice<RecommendationSource>(
+             title: '推荐来源',
+diff --git a/lib/features/video/data/api_video_extras_repository.dart b/lib/features/video/data/api_video_extras_repository.dart
+index 180e3bc998bb45bb2f62fb424a4a3b8e5f69fad9..8d85d8d255cef2962547b791adc30258f0b82a70 100644
+--- a/lib/features/video/data/api_video_extras_repository.dart
++++ b/lib/features/video/data/api_video_extras_repository.dart
+@@ -7,9 +7,11 @@ import '../../../shared/data/video_access_mapper.dart';
+ import '../../../core/network/api_requests.dart';
+ import '../../../domain/request_cancellation.dart';
+ import '../../../domain/video.dart';
++import '../../../domain/video_tag.dart';
+ import '../domain/video_extras_repository.dart';
+ 
+-class ApiVideoExtrasRepository implements VideoExtrasRepository {
++class ApiVideoExtrasRepository
++    implements VideoExtrasRepository, VideoTagLookup {
+   ApiVideoExtrasRepository(this.api, this.requests);
+   final BiliApiClient api;
+   final ApiRequests requests;
+@@ -22,6 +24,17 @@ class ApiVideoExtrasRepository implements VideoExtrasRepository {
+     cancellation: cancellation,
+   );
+   @override
++  Future<List<VideoTag>> loadTagDetails(
++    VideoId id, {
++    required RequestCancellation cancellation,
++  }) => requests.run((context) async {
++    final tags = await api.getVideoTagDetails(id.value, context: context);
++    return List.unmodifiable([
++      for (final tag in tags)
++        VideoTag(id: tag.id, name: tag.name, type: tag.type),
++    ]);
++  }, cancellation: cancellation);
++  @override
+   Future<List<VideoSummary>> loadRelated(
+     VideoId id, {
+     required RequestCancellation cancellation,
+diff --git a/lib/shared/application/recommendation_filter_provider.dart b/lib/shared/application/recommendation_filter_provider.dart
+index 9b07f93c699260a0a9acae6c3739f291e1991c05..79e3f8803872f6bb711eea117c661bc0f4bbd883 100644
+--- a/lib/shared/application/recommendation_filter_provider.dart
++++ b/lib/shared/application/recommendation_filter_provider.dart
+@@ -1,6 +1,9 @@
+ import 'package:flutter_riverpod/flutter_riverpod.dart';
+ 
+ import '../../domain/recommendation_settings.dart';
++import '../../features/local_blacklist/application/local_blacklist_controller.dart';
++import '../../features/local_blacklist/application/local_hidden_videos_controller.dart';
++import '../../features/local_blacklist/application/local_blocked_channels_controller.dart';
+ import '../../features/settings/application/settings_controller.dart';
+ 
+ final recommendationSettingsProvider = Provider<RecommendationSettings>(
+@@ -10,5 +13,10 @@ final recommendationSettingsProvider = Provider<RecommendationSettings>(
+ );
+ 
+ final recommendationFilterProvider = Provider<RecommendationFilter>(
+-  (ref) => RecommendationFilter(ref.watch(recommendationSettingsProvider)),
++  (ref) => RecommendationFilter(
++    ref.watch(recommendationSettingsProvider),
++    blockedUids: ref.watch(localBlacklistUidsProvider),
++    hiddenVideoIds: ref.watch(localHiddenVideoIdsProvider),
++    blockedChannelIds: ref.watch(localBlockedChannelIdsProvider),
++  ),
+ );
+diff --git a/lib/shared/application/video_tag_lookup_provider.dart b/lib/shared/application/video_tag_lookup_provider.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..07ebbc679ee30911e356f4dba4906b021b64e51a
+--- /dev/null
++++ b/lib/shared/application/video_tag_lookup_provider.dart
+@@ -0,0 +1,7 @@
++import 'package:flutter_riverpod/flutter_riverpod.dart';
++
++import '../../domain/video_tag.dart';
++
++/// Provided by the app composition root. A null implementation means tag
++/// lookup is unavailable (for example in minimal provider trees).
++final videoTagLookupProvider = Provider<VideoTagLookup?>((ref) => null);
+diff --git a/lib/shared/ui/comment_more_menu.dart b/lib/shared/ui/comment_more_menu.dart
+index b8eef2ab94fc638286e8aa21cd8829cbbe412d96..ec0afbc66ba11e60fa05604d402599dbd7e9ebe5 100644
+--- a/lib/shared/ui/comment_more_menu.dart
++++ b/lib/shared/ui/comment_more_menu.dart
+@@ -7,12 +7,13 @@ import '../../features/comments/application/comment_image_saver.dart';
+ import 'television_text_field.dart';
+ import '../../features/comments/application/comments_controller.dart';
+ import '../../features/comments/domain/comments_repository.dart';
++import '../../features/local_blacklist/application/local_blacklist_controller.dart';
+ import 'app_dialog.dart';
+ import 'app_notice.dart';
+ import 'comment_rich_content.dart';
+ import 'save_widget_image.dart';
+ 
+-enum _Action { copy, save, report, pin, delete }
++enum _Action { copy, save, report, pin, delete, localBlock }
+ 
+ Future<void> showCommentMoreMenu({
+   required BuildContext context,
+@@ -85,6 +86,14 @@ Future<void> showCommentMoreMenu({
+           '举报',
+           enabled: writable && !state.uncertain.contains('report:$id'),
+         ),
++      if (comment.authorId case final authorId?
++          when authorId.isValid && authorId != state.viewerId)
++        item(
++          _Action.localBlock,
++          Icons.person_off_outlined,
++          '本地拉黑此用户',
++          enabled: writable,
++        ),
+       if (state.isUpper && target.rootId == null)
+         item(
+           _Action.pin,
+@@ -164,6 +173,26 @@ Future<void> showCommentMoreMenu({
+       if (!current()) return;
+       success = await controller.deleteComment(id);
+       notice = '评论已删除';
++    case _Action.localBlock:
++      final authorId = comment.authorId;
++      if (authorId == null) return;
++      if (!await confirm(
++        '本地拉黑此用户',
++        '将 @${comment.author}（UID ${authorId.value}）加入本地黑名单？\n\n只在当前设备的推荐和评论区隐藏该用户，不影响 B 站账号黑名单。',
++      )) {
++        return;
++      }
++      try {
++        await ref
++            .read(localBlacklistProvider.notifier)
++            .add(authorId, name: comment.author);
++        if (context.mounted) showAppNotice(context, '已加入本地黑名单');
++      } catch (_) {
++        if (context.mounted) {
++          showAppNotice(context, '保存本地黑名单失败，请重试');
++        }
++      }
++      return;
+   }
+   if (!context.mounted || !current()) return;
+   if (success) {
+diff --git a/lib/shared/ui/video_card.dart b/lib/shared/ui/video_card.dart
+index 2a7e8d180418f8a07b5aac1e2047364705292643..4cb7977ff5bd866fa2873b8c1e10a658328b57e1 100644
+--- a/lib/shared/ui/video_card.dart
++++ b/lib/shared/ui/video_card.dart
+@@ -70,6 +70,8 @@ enum _OpenAction { current, background, author, preview }
+ enum VideoCardMenuAction {
+   notInterested,
+   notInterestedInUploader,
++  localBlockUploader,
++  localBlockChannel,
+   watchLater,
+   cancelWatchLater,
+   removeWatchLater,
+@@ -761,6 +763,8 @@ final class _VideoCardState extends State<VideoCard> {
+   static IconData _menuIcon(VideoCardMenuAction action) => switch (action) {
+     VideoCardMenuAction.notInterested => Icons.not_interested_outlined,
+     VideoCardMenuAction.notInterestedInUploader => Icons.person_off_outlined,
++    VideoCardMenuAction.localBlockUploader => Icons.block,
++    VideoCardMenuAction.localBlockChannel => Icons.tag_outlined,
+     VideoCardMenuAction.watchLater => Icons.watch_later_outlined,
+     VideoCardMenuAction.cancelWatchLater => Icons.watch_later_outlined,
+     VideoCardMenuAction.removeWatchLater ||
+@@ -771,6 +775,8 @@ final class _VideoCardState extends State<VideoCard> {
+   static String _menuLabel(VideoCardMenuAction action) => switch (action) {
+     VideoCardMenuAction.notInterested => '不感兴趣',
+     VideoCardMenuAction.notInterestedInUploader => '不想看此 UP 主',
++    VideoCardMenuAction.localBlockUploader => '本地拉黑此 UP 主',
++    VideoCardMenuAction.localBlockChannel => '本地屏蔽此频道/话题',
+     VideoCardMenuAction.watchLater => '稍后再看',
+     VideoCardMenuAction.cancelWatchLater => '取消稍后再看',
+     VideoCardMenuAction.removeWatchLater => '取消稍后再看',
+diff --git a/packages/bili_api/lib/src/api_client.dart b/packages/bili_api/lib/src/api_client.dart
+index a43705a844f04f298db1b4e484dc06a6af3e186b..8a1648c8761c45b499b12425e2947ee287d16269 100644
+--- a/packages/bili_api/lib/src/api_client.dart
++++ b/packages/bili_api/lib/src/api_client.dart
+@@ -1375,7 +1375,7 @@ final class BiliApiClient {
+     const endpoint = 'video_tags';
+     final data = await _jsonValue(
+       _api.replace(
+-        path: '/x/tag/archive/tags',
++        path: '/x/web-interface/view/detail/tag',
+         queryParameters: {'bvid': bvid},
+       ),
+       endpoint,
+@@ -1392,6 +1392,35 @@ final class BiliApiClient {
+     return List.unmodifiable(tags);
+   }
+ 
++  Future<List<ApiVideoTag>> getVideoTagDetails(
++    String bvid, {
++    ApiRequestContext? context,
++  }) async {
++    _validateBvid(bvid);
++    const endpoint = 'video_tags';
++    final data = await _jsonValue(
++      _api.replace(
++        path: '/x/web-interface/view/detail/tag',
++        queryParameters: {'bvid': bvid},
++      ),
++      endpoint,
++      context,
++    );
++    final tags = <ApiVideoTag>[];
++    final seen = <String>{};
++    for (final value in _list(data, endpoint).take(100)) {
++      final item = _map(value, endpoint);
++      final id = _userMid(item['tag_id']);
++      final name = _string(item['tag_name'])?.trim() ?? '';
++      final type = _string(item['tag_type']) ?? '';
++      if (id == null || name.isEmpty || type == 'bgm' || !seen.add(id)) {
++        continue;
++      }
++      tags.add(ApiVideoTag(id: id, name: name, type: type));
++    }
++    return List.unmodifiable(tags);
++  }
++
+   Future<List<ApiVideoSummary>> getRelatedVideos(
+     String bvid, {
+     ApiRequestContext? context,
+@@ -1850,9 +1879,8 @@ final class BiliApiClient {
+           .map((v) => _commentImage(_commentMap(v)['img_src']))
+           .whereType<Uri>(),
+     );
+-    final location = _text(
+-      _commentMap(entry['reply_control'])['location'],
+-    )?.trim();
++    final location = _text(_commentMap(entry['reply_control'])['location'])
++        ?.trim();
+     final card = _commentMap(_commentMap(member['user_sailing'])['cardbg']);
+     final fan = _commentMap(card['fan']);
+     final pendant = _commentMap(member['pendant']);
+@@ -3320,9 +3348,9 @@ final class BiliApiClient {
+ 
+   static Map<String, String> _playurlWebContext() {
+     final random = Random.secure();
+-    String placeholder(int bytes) => base64Encode(
+-      List<int>.generate(bytes, (_) => random.nextInt(256)),
+-    ).replaceAll('=', '');
++    String placeholder(int bytes) =>
++        base64Encode(List<int>.generate(bytes, (_) => random.nextInt(256)))
++            .replaceAll('=', '');
+     // Web player context uses fresh noise, never real device fingerprints.
+     return {
+       'gaia_source': 'pre-load',
+diff --git a/packages/bili_api/lib/src/clients/home_client.dart b/packages/bili_api/lib/src/clients/home_client.dart
+index 588b487b90cf07a0cdc4772690b014276bdf62bc..74025bf6cd35e7284276e6b3beed4c7639a81539 100644
+--- a/packages/bili_api/lib/src/clients/home_client.dart
++++ b/packages/bili_api/lib/src/clients/home_client.dart
+@@ -60,6 +60,49 @@ final class HomeClient {
+     );
+   }
+ 
++  /// Number of dynamics posted above the server's last feed baseline.
++  ///
++  /// Unlike loading the feed, this does not consume the server-side update
++  /// counter. The caller is responsible for ignoring results after logout or
++  /// an account switch.
++  Future<int> dynamicUpdateCount({
++    String type = 'all',
++    String updateBaseline = '0',
++    ApiRequestContext? context,
++  }) async {
++    const endpoint = 'home_dynamic_update';
++    final safeType = switch (type) {
++      'all' || 'video' || 'pgc' || 'article' => type,
++      _ => throw ArgumentError.value(type, 'type'),
++    };
++    if (!RegExp(r'^[0-9]{1,20}$').hasMatch(updateBaseline)) {
++      throw ArgumentError.value(updateBaseline, 'updateBaseline');
++    }
++    final data = await api.requestJson(
++      Uri.https(
++        'api.bilibili.com',
++        '/x/polymer/web-dynamic/v1/feed/all/update',
++        {
++          'type': safeType,
++          'update_baseline': updateBaseline,
++          'platform': 'web',
++        },
++      ),
++      endpoint,
++      context: context,
++    );
++    final raw = data['update_num'];
++    final parsed = switch (raw) {
++      int value => value,
++      String value => int.tryParse(value.trim()),
++      _ => null,
++    };
++    if (parsed == null || parsed < 0 || parsed > 1000000) {
++      throw const ApiFailure(ApiFailureCategory.protocol, endpoint);
++    }
++    return parsed;
++  }
++
+   Future<void> removeFavorite(
+     String folderId,
+     String aid, {
+diff --git a/packages/bili_api/lib/src/models.dart b/packages/bili_api/lib/src/models.dart
+index c1dc36d376553a7e8b88cec1d3179d2c782c332e..47082e115ef650713e0dadb8b3261705e12f2a19 100644
+--- a/packages/bili_api/lib/src/models.dart
++++ b/packages/bili_api/lib/src/models.dart
+@@ -107,6 +107,14 @@ final class ApiSessionPage extends ApiPage<ApiInboxEntry> {
+   final bool canReadAll;
+ }
+ 
++final class ApiVideoTag {
++  const ApiVideoTag({required this.id, required this.name, this.type = ''});
++
++  final String id;
++  final String name;
++  final String type;
++}
++
+ final class ApiVideoSummary {
+   const ApiVideoSummary({
+     required this.bvid,
+diff --git a/tool/build-android-development.ps1 b/tool/build-android-development.ps1
+index 931a6dc9391a52f6d854ef0f2bff55efb6daa1b9..e4ebc39f70eadb3f448fff5659776b4460162302 100644
+--- a/tool/build-android-development.ps1
++++ b/tool/build-android-development.ps1
+@@ -29,6 +29,9 @@ try {
+   $buildArgs = @('build', 'apk', "--$buildMode", '--target-platform', $platform.flutterTarget, '--split-per-abi',
+     '--target', 'lib/main.dart', $AndroidDevelopmentBuildArgument,
+     "--dart-define=BILISAIL_RELEASE_VERSION=$version")
++  if (-not [string]::IsNullOrWhiteSpace($env:BILISAIL_UPDATE_REPOSITORY)) {
++    $buildArgs += "--dart-define=BILISAIL_UPDATE_REPOSITORY=$($env:BILISAIL_UPDATE_REPOSITORY)"
++  }
+   # Flutter also skips plugin-registrant regeneration with --no-pub.
+   # Switching Profile/Debug to Release must remove dev-only native plugins.
+   & flutter @buildArgs
