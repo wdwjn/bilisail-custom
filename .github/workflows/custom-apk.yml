@@ -170,7 +170,7 @@ jobs:
         shell: pwsh
         run: |
           $version = '${{ needs.plan.outputs.version }}'
-          $source = 'build/development/android-arm64/BiliSail-test-arm64-Release.apk'
+          $source = 'build/development/android-arm64/BiliSail-test-arm64-release.apk'
           if (!(Test-Path -LiteralPath $source)) { throw "APK was not produced: $source" }
           New-Item -ItemType Directory -Force -Path release | Out-Null
           $apk = "release/BiliSail-$version-android-arm64.apk"
