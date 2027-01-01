@@ -43,7 +43,7 @@ index 10f5ed9..76aada2 100644
        onExitRequested: () async {
          await widget.dependencies.close();
 diff --git a/lib/app/dependencies.dart b/lib/app/dependencies.dart
-index dc1f067..91bb59d 100644
+index dc1f067..4f2db6d 100644
 --- a/lib/app/dependencies.dart
 +++ b/lib/app/dependencies.dart
 @@ -86,6 +86,7 @@ import '../features/feed/data/api_feed_repository.dart';
@@ -89,7 +89,7 @@ index dc1f067..91bb59d 100644
          guestLiveRecommendationsProvider.overrideWith(
            (ref) => ApiHomeRepository(
              HomeClient(_guestFeed.api),
-@@ -932,6 +947,9 @@ class AppDependencies {
+@@ -932,12 +947,16 @@ class AppDependencies {
          videoExtrasRepositoryProvider.overrideWithValue(
            ApiVideoExtrasRepository(api, requests),
          ),
@@ -99,7 +99,22 @@ index dc1f067..91bb59d 100644
          commentImagePickerProvider.overrideWithValue(pickCommentImages),
          videoCommentsRepositoryProvider.overrideWithValue(
            ApiCommentsRepository(
-@@ -988,6 +1006,15 @@ class AppDependencies {
+             api,
+             requests,
+             accountScope: () => session.accountScope,
++            appCredentials: () => session.appCredentials,
+           ),
+         ),
+         commentsRepositoryProvider.overrideWith(
+@@ -946,6 +965,7 @@ class AppDependencies {
+             requests,
+             type: type,
+             accountScope: () => session.accountScope,
++            appCredentials: () => session.appCredentials,
+           ),
+         ),
+         articleRepositoryProvider.overrideWithValue(
+@@ -988,6 +1008,15 @@ class AppDependencies {
            ),
          ),
          settingsRepositoryProvider.overrideWithValue(settings),
@@ -940,6 +955,104 @@ index 36de9a0..f7d4499 100644
          clearTarget: true,
          message: notice,
        );
+diff --git a/lib/features/comments/data/api_comments_repository.dart b/lib/features/comments/data/api_comments_repository.dart
+index 2abc01c..fdf2cac 100644
+--- a/lib/features/comments/data/api_comments_repository.dart
++++ b/lib/features/comments/data/api_comments_repository.dart
+@@ -6,7 +6,9 @@ import '../../../domain/app_failure.dart';
+ import 'package:bili_api/bili_api.dart';
+ 
+ import '../../../core/network/api_requests.dart';
++import '../../../core/network/app_client_profile.dart';
+ import '../../../domain/request_cancellation.dart';
++import '../../auth/domain/app_session_credentials.dart';
+ import '../domain/comments_repository.dart';
+ import '../domain/comment_composer.dart';
+ 
+@@ -21,11 +23,16 @@ final class ApiCommentsRepository
+     this.requests, {
+     required String Function() accountScope,
+     this.type = CommentTargetType.video,
+-  }) : _scope = accountScope;
++    this._appCredentials,
++    DateTime Function()? clock,
++  }) : _scope = accountScope,
++       _clock = clock ?? DateTime.now;
+   final BiliApiClient api;
+   final CommentTargetType type;
+   final ApiRequests requests;
+   final String Function() _scope;
++  final AppSessionCredentials? Function()? _appCredentials;
++  final DateTime Function() _clock;
+   @override
+   String get accountScope => _scope();
+   @override
+@@ -296,22 +303,49 @@ final class ApiCommentsRepository
+     bool syncToDynamic = false,
+     required RequestCancellation cancellation,
+   }) => _write(
+-    (ctx) async => _entry(
+-      await api.addVideoComment(
+-        oid,
+-        message,
+-        commentType: type.value,
+-        rootId: rootId,
+-        parentId: parentId,
+-        pictures: [
+-          for (final p in pictures)
+-            ApiCommentPicture(p.url, p.width, p.height, p.sizeKiB),
+-        ],
+-        mentions: {for (final e in mentions.entries) e.key: e.value.value},
+-        syncToDynamic: syncToDynamic,
+-        context: ctx,
+-      ),
+-    ),
++    (ctx) async {
++      final app = _appCredentials?.call();
++      final picturePayload = [
++        for (final p in pictures)
++          ApiCommentPicture(p.url, p.width, p.height, p.sizeKiB),
++      ];
++      final mentionPayload = {
++        for (final e in mentions.entries) e.key: e.value.value,
++      };
++      final comment =
++          app != null &&
++              _scope() == 'user:${app.mid}' &&
++              app.accessToken.isNotEmpty &&
++              !app.invalid &&
++              app.expiresAt.isAfter(_clock())
++          ? await api.addVideoCommentWithApp(
++              oid,
++              message,
++              commentType: type.value,
++              rootId: rootId,
++              parentId: parentId,
++              pictures: picturePayload,
++              mentions: mentionPayload,
++              syncToDynamic: syncToDynamic,
++              profile: app.clientKind.apiProfile,
++              buvid: app.buvid,
++              accessToken: app.accessToken,
++              accountMid: app.mid,
++              context: ctx,
++            )
++          : await api.addVideoComment(
++              oid,
++              message,
++              commentType: type.value,
++              rootId: rootId,
++              parentId: parentId,
++              pictures: picturePayload,
++              mentions: mentionPayload,
++              syncToDynamic: syncToDynamic,
++              context: ctx,
++            );
++      return _entry(comment);
++    },
+     cancellation,
+   );
+ 
 diff --git a/lib/features/feed/application/dynamic_updates_controller.dart b/lib/features/feed/application/dynamic_updates_controller.dart
 new file mode 100644
 index 0000000..b9d07eb
@@ -4454,10 +4567,64 @@ index 2a7e8d1..4cb7977 100644
      VideoCardMenuAction.cancelWatchLater => '取消稍后再看',
      VideoCardMenuAction.removeWatchLater => '取消稍后再看',
 diff --git a/packages/bili_api/lib/src/api_client.dart b/packages/bili_api/lib/src/api_client.dart
-index cfacee5..0fe9e56 100644
+index cfacee5..e6218c4 100644
 --- a/packages/bili_api/lib/src/api_client.dart
 +++ b/packages/bili_api/lib/src/api_client.dart
-@@ -1283,6 +1283,10 @@ final class BiliApiClient {
+@@ -402,11 +402,13 @@ final class BiliApiClient {
+         path == '/x/v2/view/coin/add';
+     final heartbeat = path == '/x/report/heartbeat/mobile';
+     final history = path == '/x/v2/history/report';
++    final commentAdd = path == '/x/v2/reply/add';
+     if (!passport &&
+         !session &&
+         !videoAction &&
+         !heartbeat &&
+         !history &&
++        !commentAdd &&
+         !feedPaths.contains(path)) {
+       throw ArgumentError('Unsupported App destination');
+     }
+@@ -414,7 +416,7 @@ final class BiliApiClient {
+       throw ArgumentError('Invalid App device identity');
+     }
+     final feedback = path.startsWith('/x/feed/dislike');
+-    if ((feedback || videoAction || heartbeat || history) &&
++    if ((feedback || videoAction || heartbeat || history || commentAdd) &&
+         (accessToken == null || accessToken.isEmpty)) {
+       throw ApiFailure(ApiFailureCategory.authentication, endpoint);
+     }
+@@ -448,7 +450,7 @@ final class BiliApiClient {
+       'buvid': buvid,
+       'app-key': profile.appKeyHeader,
+       'env': 'prod',
+-      if (videoAction || history) ...{
++      if (videoAction || history || commentAdd) ...{
+         'referer': 'https://www.bilibili.com/',
+         'x-bili-aurora-zone': 'sh001',
+         if (appAccountMid != null) ...appAccountHeaders(appAccountMid),
+@@ -465,14 +467,19 @@ final class BiliApiClient {
+     final uri = Uri.https(
+       passport || session
+           ? 'passport.bilibili.com'
+-          : heartbeat || history || favorite
++          : heartbeat || history || favorite || commentAdd
+           ? 'api.bilibili.com'
+           : 'app.bilibili.com',
+       path,
+     );
+     _riskControl.check(uri, endpoint, epoch, _clock());
+     ApiHttpResponse response;
+-    if (passport || sessionWrite || videoAction || heartbeat || history) {
++    if (passport ||
++        sessionWrite ||
++        videoAction ||
++        heartbeat ||
++        history ||
++        commentAdd) {
+       final transport = _transport;
+       if (transport is! ApiFormTransport) {
+         throw ApiFailure(ApiFailureCategory.unavailable, endpoint);
+@@ -1283,6 +1290,10 @@ final class BiliApiClient {
              : 'https://www.bilibili.com',
          'Cookie': cookie,
        };
@@ -4468,7 +4635,7 @@ index cfacee5..0fe9e56 100644
        final operation = upload != null
            ? (transport as ApiMultipartTransport).postMultipart(
                uri,
-@@ -1379,7 +1383,7 @@ final class BiliApiClient {
+@@ -1379,7 +1390,7 @@ final class BiliApiClient {
      const endpoint = 'video_tags';
      final data = await _jsonValue(
        _api.replace(
@@ -4477,7 +4644,7 @@ index cfacee5..0fe9e56 100644
          queryParameters: {'bvid': bvid},
        ),
        endpoint,
-@@ -1396,6 +1400,35 @@ final class BiliApiClient {
+@@ -1396,6 +1407,35 @@ final class BiliApiClient {
      return List.unmodifiable(tags);
    }
  
@@ -4513,7 +4680,102 @@ index cfacee5..0fe9e56 100644
    Future<List<ApiVideoSummary>> getRelatedVideos(
      String bvid, {
      ApiRequestContext? context,
-@@ -3345,9 +3378,9 @@ final class BiliApiClient {
+@@ -2239,6 +2279,94 @@ final class BiliApiClient {
+     );
+   }
+ 
++  /// Sends a comment with the same App-authenticated channel as the official
++  /// Android client. Some accounts have Web comments restricted to themselves
++  /// even when their App session can publish normally.
++  Future<ApiVideoComment> addVideoCommentWithApp(
++    String aid,
++    String message, {
++    String? rootId,
++    String? parentId,
++    List<ApiCommentPicture> pictures = const [],
++    Map<String, String> mentions = const {},
++    bool syncToDynamic = false,
++    int commentType = 1,
++    ApiAppProfile profile = ApiAppProfile.phone,
++    required String buvid,
++    required String accessToken,
++    required String accountMid,
++    ApiRequestContext? context,
++  }) async {
++    _validateCommentId(aid);
++    _validateCommentType(commentType);
++    if (rootId != null) _validateCommentId(rootId);
++    if (parentId != null) _validateCommentId(parentId);
++    for (final mid in mentions.values) {
++      _validateCommentId(mid);
++    }
++    if ((message.trim().isEmpty && pictures.isEmpty) ||
++        message.runes.length > 1000 ||
++        pictures.length > 9 ||
++        (pictures.isNotEmpty && rootId != null) ||
++        pictures.any(
++          (p) =>
++              p.url.scheme != 'https' ||
++              p.url.userInfo.isNotEmpty ||
++              p.url.hasQuery ||
++              !(p.url.host == 'hdslb.com' ||
++                  p.url.host.endsWith('.hdslb.com')) ||
++              p.width <= 0 ||
++              p.height <= 0 ||
++              !p.sizeKiB.isFinite ||
++              p.sizeKiB <= 0,
++        ) ||
++        (parentId != null && rootId == null)) {
++      throw ArgumentError('Invalid comment content or reply target');
++    }
++    const endpoint = 'comment_add_app';
++    final data = await requestAppJson(
++      '/x/v2/reply/add',
++      {
++        'oid': aid,
++        'type': '$commentType',
++        'message': message,
++        'root': rootId ?? '0',
++        'parent': parentId ?? rootId ?? '0',
++        if (pictures.isNotEmpty)
++          'pictures': jsonEncode(pictures.map((p) => p.toJson()).toList()),
++        if (mentions.isNotEmpty)
++          'at_name_to_mid': jsonEncode({
++            for (final entry in mentions.entries)
++              entry.key: int.parse(entry.value),
++          }),
++        if (syncToDynamic) 'sync_to_dynamic': '1',
++        'plat': '2',
++        'mobi_app': profile.mobiApp,
++        'platform': 'android',
++        'build': profile.build,
++        'c_locale': 'zh-Hans_CN',
++        's_locale': 'zh-Hans_CN',
++        'scene': 'main',
++        'spmid': 'united.player-video-detail.0.0',
++        'from_spmid': 'tm.recommend.0.0',
++        'disable_rcmd': '0',
++        'has_vote_option': 'false',
++        'statistics': profile.statistics,
++      },
++      endpoint: endpoint,
++      profile: profile,
++      buvid: buvid,
++      accessToken: accessToken,
++      appAccountMid: accountMid,
++      context: context,
++    );
++    return _comment(
++      _map(data['reply'], endpoint),
++      endpoint,
++      submissionMessage: _text(data['success_toast'])?.trim(),
++    );
++  }
++
+   Future<List<ApiCommentMention>> searchCommentMentions(
+     String keyword, {
+     ApiRequestContext? context,
+@@ -3345,9 +3473,9 @@ final class BiliApiClient {
  
    static Map<String, String> _playurlWebContext() {
      final random = Random.secure();
@@ -4526,7 +4788,7 @@ index cfacee5..0fe9e56 100644
      // Web player context uses fresh noise, never real device fingerprints.
      return {
        'gaia_source': 'pre-load',
-@@ -3907,7 +3940,13 @@ final class BiliApiClient {
+@@ -3907,7 +4035,13 @@ final class BiliApiClient {
      };
      if (includeWebIdentity) {
        final cookie = cookieJar.headerFor(uri, now: _clock());
