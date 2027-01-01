@@ -96,17 +96,22 @@ jobs:
           path: custom
           persist-credentials: false
 
-      - name: Apply the customization patch
+      - name: Apply the customization patches
         shell: bash
         env:
           EXPECTED_VERSION: ${{ needs.plan.outputs.version }}
         run: |
           set -euo pipefail
-          patch="custom/patches/custom.patch"
-          if ! git apply --index --whitespace=nowarn "$patch"; then
-            echo "Patch did not apply directly; trying a three-way apply against the recorded base."
-            git apply --3way --index --whitespace=nowarn "$patch"
-          fi
+          for patch in custom/patches/custom.patch custom/patches/comment-identity.patch; do
+            if [ ! -f "$patch" ]; then
+              echo "::error::Missing customization patch: $patch"
+              exit 1
+            fi
+            if ! git apply --index --whitespace=nowarn "$patch"; then
+              echo "Patch $patch did not apply directly; trying a three-way apply against the recorded base."
+              git apply --3way --index --whitespace=nowarn "$patch"
+            fi
+          done
           version=$(sed -n 's/^version:[[:space:]]*//p' pubspec.yaml | head -n 1 | tr -d '\r')
           if [ "$version" != "$EXPECTED_VERSION" ]; then
             echo "::error::pubspec version '$version' does not match upstream tag version '$EXPECTED_VERSION'."

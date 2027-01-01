@@ -1,0 +1,118 @@
+diff --git a/packages/bili_api/lib/src/api_client.dart b/packages/bili_api/lib/src/api_client.dart
+index 8a1648c..d0b05f9 100644
+--- a/packages/bili_api/lib/src/api_client.dart
++++ b/packages/bili_api/lib/src/api_client.dart
+@@ -1279,6 +1279,12 @@ final class BiliApiClient {
+             : 'https://www.bilibili.com',
+         'Cookie': cookie,
+       };
++      if (uri.path == '/x/v2/reply/add') {
++        final accountMid = cookieValue(cookie, 'DedeUserID');
++        if (accountMid != null) {
++          headers.addAll(appWebIdentityHeaders(accountMid));
++        }
++      }
+       final operation = upload != null
+           ? (transport as ApiMultipartTransport).postMultipart(
+               uri,
+diff --git a/packages/bili_api/lib/src/app_profile.dart b/packages/bili_api/lib/src/app_profile.dart
+index ff4f300..2133b47 100644
+--- a/packages/bili_api/lib/src/app_profile.dart
++++ b/packages/bili_api/lib/src/app_profile.dart
+@@ -107,6 +107,23 @@ Map<String, String> appAccountHeaders(String accountMid) {
+   };
+ }
+ 
++/// Client identity expected by Bilibili's comment risk control.
++///
++/// The Web comment form still uses the logged-in Web cookies, but modern
++/// Bilibili risk checks treat a browser-like form without these headers as a
++/// less trusted client and silently restrict the new comment to its author.
++Map<String, String> appWebIdentityHeaders(String accountMid) {
++  if (!RegExp(r'^[1-9][0-9]{0,19}$').hasMatch(accountMid)) {
++    return const {};
++  }
++  return {
++    'env': 'prod',
++    'app-key': ApiAppProfile.phone.appKeyHeader,
++    'x-bili-aurora-zone': 'sh001',
++    ...appAccountHeaders(accountMid),
++  };
++}
++
+ String _deviceToken(String value, String fallback) =>
+     value.isNotEmpty &&
+         value.length <= 100 &&
+diff --git a/packages/bili_api/lib/src/cookies.dart b/packages/bili_api/lib/src/cookies.dart
+index 3d25370..4263dca 100644
+--- a/packages/bili_api/lib/src/cookies.dart
++++ b/packages/bili_api/lib/src/cookies.dart
+@@ -1,5 +1,18 @@
+ import 'dart:io';
+ 
++/// Reads one cookie value from a serialized `Cookie` request header.
++String? cookieValue(String? header, String name) {
++  if (header == null) return null;
++  for (final part in header.split(';')) {
++    final entry = part.trim();
++    final separator = entry.indexOf('=');
++    if (separator > 0 && entry.substring(0, separator) == name) {
++      return entry.substring(separator + 1).trim();
++    }
++  }
++  return null;
++}
++
+ final class ApiCookieJar {
+   final List<_StoredCookie> _cookies = [];
+   int _generation = 0;
+diff --git a/packages/bili_api/lib/src/web_device_context.dart b/packages/bili_api/lib/src/web_device_context.dart
+index a200903..e3aa191 100644
+--- a/packages/bili_api/lib/src/web_device_context.dart
++++ b/packages/bili_api/lib/src/web_device_context.dart
+@@ -2,6 +2,7 @@ import 'dart:async';
+ import 'dart:convert';
+ import 'dart:io';
+ 
++import 'app_profile.dart';
+ import 'cookies.dart';
+ import 'models.dart';
+ import 'risk_control.dart';
+@@ -158,6 +159,10 @@ final class WebDeviceContext {
+         'Accept': 'application/json',
+         'Cookie': ?temporary.headerFor(uri, now: clock()),
+       };
++      final accountMid = cookieValue(headers['Cookie'], 'DedeUserID');
++      if (accountMid != null) {
++        headers.addAll(appWebIdentityHeaders(accountMid));
++      }
+       final remaining = deadline.difference(clock());
+       try {
+         final operation = body == null
+diff --git a/packages/bili_api/test/comment_composer_test.dart b/packages/bili_api/test/comment_composer_test.dart
+index 7de5d01..fa855f8 100644
+--- a/packages/bili_api/test/comment_composer_test.dart
++++ b/packages/bili_api/test/comment_composer_test.dart
+@@ -23,6 +23,7 @@ void main() {
+         ..receive(Uri.https('api.bilibili.com', '/'), [
+           'SESSDATA=fixture; Path=/; Secure',
+           'bili_jct=fixture-csrf; Path=/; Secure',
++          'DedeUserID=9007199254740993; Path=/; Secure',
+         ]),
+     );
+   });
+@@ -92,6 +93,14 @@ void main() {
+         expect(transport.fields['at_name_to_mid'], '{"读者":9007199254740993}');
+         expect(transport.fields['sync_to_dynamic'], '1');
+         expect(transport.fields['csrf'], 'fixture-csrf');
++        expect(transport.headers['env'], 'prod');
++        expect(transport.headers['app-key'], 'android64');
++        expect(transport.headers['x-bili-aurora-zone'], 'sh001');
++        expect(transport.headers['x-bili-mid'], '9007199254740993');
++        expect(
++          transport.headers['x-bili-aurora-eid'],
++          'WFQBQVAND1MCWE1VUV0IRQ',
++        );
+       }
+       await api.addVideoComment('42', '', pictures: [picture]);
+       expect(transport.fields.containsKey('sync_to_dynamic'), false);
