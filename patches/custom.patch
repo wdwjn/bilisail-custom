@@ -1,8 +1,8 @@
 diff --git a/lib/app/bili_app.dart b/lib/app/bili_app.dart
-index 8f87215257f39a940978ceea390fd326f2403109..9393ad8020d38139864297ea769350f0d233b909 100644
+index 10f5ed9..76aada2 100644
 --- a/lib/app/bili_app.dart
 +++ b/lib/app/bili_app.dart
-@@ -24,6 +24,7 @@ import '../features/downloads/presentation/download_dialog.dart';
+@@ -25,6 +25,7 @@ import '../features/downloads/presentation/download_dialog.dart';
  import '../features/auth/presentation/account_button.dart';
  import '../features/feed/application/feed_controller.dart';
  import '../features/feed/application/watch_later_removal_controller.dart';
@@ -10,7 +10,7 @@ index 8f87215257f39a940978ceea390fd326f2403109..9393ad8020d38139864297ea769350f0
  import '../features/messages/application/messages_controller.dart';
  import '../features/search/application/search_controller.dart';
  import '../features/video/application/video_controller.dart';
-@@ -44,6 +45,7 @@ import '../features/library/application/library_controller.dart';
+@@ -45,6 +46,7 @@ import '../features/library/application/library_controller.dart';
  import '../features/playback/presentation/playback_panel.dart';
  import '../features/playback/application/playback_session.dart';
  import '../features/playback/presentation/playback_snapshot_builder.dart';
@@ -19,9 +19,9 @@ index 8f87215257f39a940978ceea390fd326f2403109..9393ad8020d38139864297ea769350f0
  import '../features/settings/presentation/app_update_host.dart';
  import '../features/settings/domain/app_settings.dart';
 @@ -138,6 +140,13 @@ class _BiliAppState extends ConsumerState<BiliApp> {
-         onError: (Object _, StackTrace _) => binding.allowFirstFrame(),
-       ),
-     );
+         fireImmediately: true,
+       );
+     }
 +    // Start loading the local blacklist before the first feed paints so its
 +    // filters are applied without waiting for a later interaction.
 +    unawaited(
@@ -32,7 +32,7 @@ index 8f87215257f39a940978ceea390fd326f2403109..9393ad8020d38139864297ea769350f0
      _router = createBiliRouter(
        onExitRequested: widget.dependencies.close,
        onActivateBrowser: () => unawaited(widget.dependencies.window.activate()),
-@@ -471,6 +480,9 @@ class _BiliAppState extends ConsumerState<BiliApp> {
+@@ -472,6 +481,9 @@ class _BiliAppState extends ConsumerState<BiliApp> {
        onResume: () {
          unawaited(widget.dependencies.session.checkAppSession());
          _checkHomeBadge();
@@ -43,7 +43,7 @@ index 8f87215257f39a940978ceea390fd326f2403109..9393ad8020d38139864297ea769350f0
        onExitRequested: () async {
          await widget.dependencies.close();
 diff --git a/lib/app/dependencies.dart b/lib/app/dependencies.dart
-index 01fd9e75d58b257f0086bdd76197c1e1ab867a3c..953adfd17abcb8e38586da794ea046f99f0cfab9 100644
+index dc1f067..91bb59d 100644
 --- a/lib/app/dependencies.dart
 +++ b/lib/app/dependencies.dart
 @@ -86,6 +86,7 @@ import '../features/feed/data/api_feed_repository.dart';
@@ -62,7 +62,7 @@ index 01fd9e75d58b257f0086bdd76197c1e1ab867a3c..953adfd17abcb8e38586da794ea046f9
  import '../shared/data/public_bilibili_link_repository.dart';
  import '../features/article/application/article_provider.dart';
  import '../features/article/data/api_article_repository.dart';
-@@ -147,6 +149,12 @@ import '../features/live/application/live_controller.dart';
+@@ -149,6 +151,12 @@ import '../features/live/application/live_controller.dart';
  import '../features/live/data/api_live_repository.dart';
  import '../features/live/application/live_card_preview_controller.dart';
  import '../features/playback/data/local_progress_store.dart';
@@ -75,7 +75,7 @@ index 01fd9e75d58b257f0086bdd76197c1e1ab867a3c..953adfd17abcb8e38586da794ea046f9
  import '../features/settings/application/settings_controller.dart';
  import '../features/settings/application/cdn_speed_test_controller.dart';
  import '../features/settings/data/api_cdn_speed_test_repository.dart';
-@@ -816,6 +824,13 @@ class AppDependencies {
+@@ -831,6 +839,13 @@ class AppDependencies {
              accountScope: () => session.accountScope,
            ),
          ),
@@ -89,7 +89,7 @@ index 01fd9e75d58b257f0086bdd76197c1e1ab867a3c..953adfd17abcb8e38586da794ea046f9
          guestLiveRecommendationsProvider.overrideWith(
            (ref) => ApiHomeRepository(
              HomeClient(_guestFeed.api),
-@@ -917,6 +932,9 @@ class AppDependencies {
+@@ -932,6 +947,9 @@ class AppDependencies {
          videoExtrasRepositoryProvider.overrideWithValue(
            ApiVideoExtrasRepository(api, requests),
          ),
@@ -99,7 +99,7 @@ index 01fd9e75d58b257f0086bdd76197c1e1ab867a3c..953adfd17abcb8e38586da794ea046f9
          commentImagePickerProvider.overrideWithValue(pickCommentImages),
          videoCommentsRepositoryProvider.overrideWithValue(
            ApiCommentsRepository(
-@@ -973,6 +991,15 @@ class AppDependencies {
+@@ -988,6 +1006,15 @@ class AppDependencies {
            ),
          ),
          settingsRepositoryProvider.overrideWithValue(settings),
@@ -116,10 +116,10 @@ index 01fd9e75d58b257f0086bdd76197c1e1ab867a3c..953adfd17abcb8e38586da794ea046f9
            (_) => playback.sessions.isEmpty ? settings : null,
          ),
 diff --git a/lib/app/router.dart b/lib/app/router.dart
-index 175975e04661506bd5fd74a552771bfbaa785bbb..78d0f57172138edd43af436c97fb84dbd3e16fe0 100644
+index ce6a536..328f119 100644
 --- a/lib/app/router.dart
 +++ b/lib/app/router.dart
-@@ -559,6 +559,7 @@ final class _WorkspacePage extends ConsumerWidget {
+@@ -549,6 +549,7 @@ final class _WorkspacePage extends ConsumerWidget {
    Widget _featuredPage(BuildContext context, Uri location) => Consumer(
      builder: (context, ref, _) {
        final settings = ref.watch(recommendationSettingsProvider);
@@ -127,7 +127,7 @@ index 175975e04661506bd5fd74a552771bfbaa785bbb..78d0f57172138edd43af436c97fb84db
        final repo = ref.watch(
          settings.featuredAsGuest
              ? guestFeedRepositoryProvider
-@@ -629,13 +630,13 @@ final class _WorkspacePage extends ConsumerWidget {
+@@ -619,13 +620,13 @@ final class _WorkspacePage extends ConsumerWidget {
            source,
            identityRevision,
            settings.featuredAsGuest,
@@ -144,7 +144,7 @@ index 175975e04661506bd5fd74a552771bfbaa785bbb..78d0f57172138edd43af436c97fb84db
          ),
          splitWidth:
 diff --git a/lib/app/shell.dart b/lib/app/shell.dart
-index 7e25466ded1ee757ad309ed17fca2da1dfa207bb..beff78e51269846a2d51ad6bcec57274247753b7 100644
+index 0435b6b..ea82fe4 100644
 --- a/lib/app/shell.dart
 +++ b/lib/app/shell.dart
 @@ -8,7 +8,11 @@ import 'package:flutter/gestures.dart';
@@ -168,7 +168,7 @@ index 7e25466ded1ee757ad309ed17fca2da1dfa207bb..beff78e51269846a2d51ad6bcec57274
  import '../features/feed/domain/home_channel.dart';
  import '../features/playback/application/playback_manager.dart';
  import '../features/playback/presentation/playback_snapshot_builder.dart';
-@@ -2399,8 +2404,12 @@ final class _BiliAppShellState extends State<BiliAppShell>
+@@ -2368,8 +2373,12 @@ final class _BiliAppShellState extends State<BiliAppShell>
                            mainAxisAlignment: MainAxisAlignment.center,
                            children: [
                              if (extended) ...[
@@ -183,7 +183,7 @@ index 7e25466ded1ee757ad309ed17fca2da1dfa207bb..beff78e51269846a2d51ad6bcec57274
                                  size: 21,
                                ),
                                const SizedBox(width: 10),
-@@ -2429,6 +2438,7 @@ final class _BiliAppShellState extends State<BiliAppShell>
+@@ -2411,6 +2420,7 @@ final class _BiliAppShellState extends State<BiliAppShell>
        VoidCallback onTap, {
        Key? key,
        bool iconOnly = false,
@@ -191,7 +191,7 @@ index 7e25466ded1ee757ad309ed17fca2da1dfa207bb..beff78e51269846a2d51ad6bcec57274
      }) => Padding(
        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
        child: Tooltip(
-@@ -2452,8 +2462,9 @@ final class _BiliAppShellState extends State<BiliAppShell>
+@@ -2434,8 +2444,9 @@ final class _BiliAppShellState extends State<BiliAppShell>
                  ),
                  child: iconOnly
                      ? Center(
@@ -203,7 +203,7 @@ index 7e25466ded1ee757ad309ed17fca2da1dfa207bb..beff78e51269846a2d51ad6bcec57274
                            size: 21,
                            color: selected
                                ? colors.primary
-@@ -2463,8 +2474,9 @@ final class _BiliAppShellState extends State<BiliAppShell>
+@@ -2445,8 +2456,9 @@ final class _BiliAppShellState extends State<BiliAppShell>
                      : extended
                      ? Row(
                          children: [
@@ -215,7 +215,7 @@ index 7e25466ded1ee757ad309ed17fca2da1dfa207bb..beff78e51269846a2d51ad6bcec57274
                              size: 21,
                              color: selected
                                  ? colors.primary
-@@ -2490,8 +2502,9 @@ final class _BiliAppShellState extends State<BiliAppShell>
+@@ -2472,8 +2484,9 @@ final class _BiliAppShellState extends State<BiliAppShell>
                        )
                      : Column(
                          children: [
@@ -227,15 +227,15 @@ index 7e25466ded1ee757ad309ed17fca2da1dfa207bb..beff78e51269846a2d51ad6bcec57274
                              size: 21,
                              color: selected
                                  ? colors.primary
-@@ -2570,6 +2583,7 @@ final class _BiliAppShellState extends State<BiliAppShell>
+@@ -2552,6 +2565,7 @@ final class _BiliAppShellState extends State<BiliAppShell>
                        !_frameTab(context).isPlayback && section == item,
-                       () => _selectSection(item, compact: _compactChannels),
+                       () => _selectSection(item),
                        key: ValueKey('workspace-nav-${item.name}'),
 +                      section: item,
                      ),
                  ],
                ),
-@@ -2679,9 +2693,14 @@ final class _BiliAppShellState extends State<BiliAppShell>
+@@ -2636,9 +2650,14 @@ final class _BiliAppShellState extends State<BiliAppShell>
          for (final item in sections)
            NavigationDestination(
              key: ValueKey('workspace-bottom-${item.name}'),
@@ -253,7 +253,7 @@ index 7e25466ded1ee757ad309ed17fca2da1dfa207bb..beff78e51269846a2d51ad6bcec57274
                size: _bottomNavigationIconSize,
              ),
              label: item.label,
-@@ -2730,8 +2749,9 @@ final class _BiliAppShellState extends State<BiliAppShell>
+@@ -2687,8 +2706,9 @@ final class _BiliAppShellState extends State<BiliAppShell>
                                      const NavigationIndicator(
                                        animation: kAlwaysDismissedAnimation,
                                      ),
@@ -265,7 +265,7 @@ index 7e25466ded1ee757ad309ed17fca2da1dfa207bb..beff78e51269846a2d51ad6bcec57274
                                        size: _bottomNavigationIconSize,
                                        color: colors.onSurfaceVariant,
                                      ),
-@@ -3261,6 +3281,94 @@ final class _BiliAppShellState extends State<BiliAppShell>
+@@ -3214,6 +3234,94 @@ final class _BiliAppShellState extends State<BiliAppShell>
    );
  }
  
@@ -361,7 +361,7 @@ index 7e25466ded1ee757ad309ed17fca2da1dfa207bb..beff78e51269846a2d51ad6bcec57274
  // fill so the InkWell, focus and pointer targets stay in place.
  class _SelectionSurface extends StatelessWidget {
 diff --git a/lib/core/platform/external_links.dart b/lib/core/platform/external_links.dart
-index 94b7a0630705101cd8ef3a66099b716618c58f56..a169ded998b322ad20502953f88f82cdef4be657 100644
+index 94b7a06..a169ded 100644
 --- a/lib/core/platform/external_links.dart
 +++ b/lib/core/platform/external_links.dart
 @@ -1,6 +1,8 @@
@@ -391,7 +391,7 @@ index 94b7a0630705101cd8ef3a66099b716618c58f56..a169ded998b322ad20502953f88f82cd
 +                  '$appUpdateRepositoryPath/releases/tag'));
  }
 diff --git a/lib/core/storage/app_database.dart b/lib/core/storage/app_database.dart
-index 2f39371702a273d450cb1ef5d4cf7dcf310889bc..6fdb302214777d3e68142596215ed24ad2963a81 100644
+index 2f39371..6fdb302 100644
 --- a/lib/core/storage/app_database.dart
 +++ b/lib/core/storage/app_database.dart
 @@ -20,7 +20,7 @@ class AppDatabase extends GeneratedDatabase {
@@ -444,7 +444,7 @@ index 2f39371702a273d450cb1ef5d4cf7dcf310889bc..6fdb302214777d3e68142596215ed24a
        id TEXT NOT NULL PRIMARY KEY,
 diff --git a/lib/domain/app_update_repository.dart b/lib/domain/app_update_repository.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..9caa53a599f261fe82a46cb410c5c4f193d90064
+index 0000000..9caa53a
 --- /dev/null
 +++ b/lib/domain/app_update_repository.dart
 @@ -0,0 +1,19 @@
@@ -468,22 +468,22 @@ index 0000000000000000000000000000000000000000..9caa53a599f261fe82a46cb410c5c4f1
 +    !value.startsWith('.') &&
 +    !value.endsWith('.');
 diff --git a/lib/domain/recommendation_settings.dart b/lib/domain/recommendation_settings.dart
-index 62d64506655f26682242dd21e184893acf6bdead..bc8bb0da310b0838cd5101b863c156249b328717 100644
+index 016787e..4d7d99d 100644
 --- a/lib/domain/recommendation_settings.dart
 +++ b/lib/domain/recommendation_settings.dart
 @@ -1,3 +1,4 @@
 +import 'user.dart';
+ import 'keyword_index.dart';
  import 'video.dart';
  import 'recommendation_source.dart';
- export 'recommendation_source.dart';
-@@ -234,32 +235,86 @@ final class RecommendationSettings {
+@@ -227,29 +228,83 @@ final class RecommendationSettings {
  /// Compiled once per preference change; callers filter incoming pages, never
  /// scroll frames. Literal terms avoid unbounded user-defined regex execution.
  final class RecommendationFilter {
 -  RecommendationFilter(this.settings)
--    : _titles = _lowercase(settings.titleKeywords),
--      _uploaders = _lowercase(settings.uploaderKeywords),
--      _categories = _lowercase(settings.categoryKeywords);
+-    : _titles = KeywordIndex.compile(settings.titleKeywords),
+-      _uploaders = KeywordIndex.compile(settings.uploaderKeywords),
+-      _categories = KeywordIndex.compile(settings.categoryKeywords);
 +  RecommendationFilter(
 +    this.settings, {
 +    Set<UserId> blockedUids = const {},
@@ -492,9 +492,9 @@ index 62d64506655f26682242dd21e184893acf6bdead..bc8bb0da310b0838cd5101b863c15624
 +  }) : blockedUids = Set.unmodifiable(blockedUids),
 +       hiddenVideoIds = Set.unmodifiable(hiddenVideoIds),
 +       blockedChannelIds = Set.unmodifiable(blockedChannelIds),
-+       _titles = _lowercase(settings.titleKeywords),
-+       _uploaders = _lowercase(settings.uploaderKeywords),
-+       _categories = _lowercase(settings.categoryKeywords);
++       _titles = KeywordIndex.compile(settings.titleKeywords),
++       _uploaders = KeywordIndex.compile(settings.uploaderKeywords),
++       _categories = KeywordIndex.compile(settings.categoryKeywords);
  
    final RecommendationSettings settings;
 +
@@ -511,10 +511,7 @@ index 62d64506655f26682242dd21e184893acf6bdead..bc8bb0da310b0838cd5101b863c15624
 +  /// desktop cards use the matching video tag ids populated by tag lookup.
 +  /// Both are matched exactly, never against the partition name.
 +  final Set<String> blockedChannelIds;
-   final List<String> _titles, _uploaders, _categories;
- 
-   static List<String> _lowercase(List<String> words) =>
-       words.map((word) => word.toLowerCase()).toList();
+   final KeywordIndex? _titles, _uploaders, _categories;
  
 +  /// Changes whenever the effective rules change, including the local
 +  /// blacklist and hidden videos. Feed indexes compare this instead of settings
@@ -534,16 +531,16 @@ index 62d64506655f26682242dd21e184893acf6bdead..bc8bb0da310b0838cd5101b863c15624
 +      hiddenVideoIds.isNotEmpty ||
 +      blockedChannelIds.isNotEmpty ||
        (surface != RecommendationSurface.related || settings.filterRelated) &&
--      (_titles.isNotEmpty ||
--          _uploaders.isNotEmpty ||
--          _categories.isNotEmpty ||
+-      (_titles != null ||
+-          _uploaders != null ||
+-          _categories != null ||
 -          settings.minimumLikeRatio > 0 ||
 -          settings.minimumPlayCount > 0 ||
 -          surface != RecommendationSurface.discovery &&
 -              settings.minimumDurationSeconds > 0);
-+          (_titles.isNotEmpty ||
-+              _uploaders.isNotEmpty ||
-+              _categories.isNotEmpty ||
++          (_titles != null ||
++              _uploaders != null ||
++              _categories != null ||
 +              settings.minimumLikeRatio > 0 ||
 +              settings.minimumPlayCount > 0 ||
 +              surface != RecommendationSurface.discovery &&
@@ -575,7 +572,7 @@ index 62d64506655f26682242dd21e184893acf6bdead..bc8bb0da310b0838cd5101b863c15624
      if (surface == RecommendationSurface.recommended &&
          settings.exemptFollowed &&
 diff --git a/lib/domain/video.dart b/lib/domain/video.dart
-index ff52b45185702849d61b1bb9a3b853761b6ab03b..475fc4eb61a248f8153e7ea26be4c5faa73608eb 100644
+index ff52b45..475fc4e 100644
 --- a/lib/domain/video.dart
 +++ b/lib/domain/video.dart
 @@ -47,6 +47,7 @@ final class VideoSummary {
@@ -626,7 +623,7 @@ index ff52b45185702849d61b1bb9a3b853761b6ab03b..475fc4eb61a248f8153e7ea26be4c5fa
  enum RecommendationTargetKind {
 diff --git a/lib/domain/video_tag.dart b/lib/domain/video_tag.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..a31ce39bbe057dee37c9a7c17a46800513393576
+index 0000000..a31ce39
 --- /dev/null
 +++ b/lib/domain/video_tag.dart
 @@ -0,0 +1,21 @@
@@ -652,22 +649,30 @@ index 0000000000000000000000000000000000000000..a31ce39bbe057dee37c9a7c17a468005
 +  });
 +}
 diff --git a/lib/features/comments/application/comments_controller.dart b/lib/features/comments/application/comments_controller.dart
-index 013f39082a5acd7c7f9e69549875958764c6b134..0abc845f257d6aad8eb1e1ea41d3c535fab8adbe 100644
+index 36de9a0..f7d4499 100644
 --- a/lib/features/comments/application/comments_controller.dart
 +++ b/lib/features/comments/application/comments_controller.dart
-@@ -8,6 +8,7 @@ import '../../../domain/content_link.dart';
+@@ -9,6 +9,7 @@ import '../../../domain/content_link.dart';
  import '../../../domain/request_cancellation.dart';
  import '../../../domain/user.dart';
  import '../../auth/application/auth_controller.dart';
 +import '../../local_blacklist/application/local_blacklist_controller.dart';
+ import '../../settings/application/settings_controller.dart';
  import '../domain/comments_repository.dart';
  import '../domain/comment_composer.dart';
- 
-@@ -202,9 +203,11 @@ class CommentsController extends Notifier<CommentsState> {
+@@ -204,6 +205,7 @@ class CommentsController extends Notifier<CommentsState> {
    RequestCancellation _emotes = RequestCancellation();
    int _emoteGeneration = 0;
    int _generation = 0, _replyGeneration = 0;
 +  Set<UserId> _blockedUids = const {};
+ 
+   final _mainPages = FilteredPageLimit<CommentEntry>((c, f) => c.blockedBy(f));
+   final _replyPages = FilteredPageLimit<CommentEntry>((c, f) => c.blockedBy(f));
+@@ -213,10 +215,10 @@ class CommentsController extends Notifier<CommentsState> {
+           ref.read(savedCommentFilterProvider),
+           state.replyItems,
+         );
+-
    @override
    CommentsState build() {
      final auth = ref.watch(authControllerProvider);
@@ -675,7 +680,7 @@ index 013f39082a5acd7c7f9e69549875958764c6b134..0abc845f257d6aad8eb1e1ea41d3c535
      _cancel();
      final generation = ++_generation;
      ++_replyGeneration;
-@@ -257,6 +260,45 @@ class CommentsController extends Notifier<CommentsState> {
+@@ -269,6 +271,45 @@ class CommentsController extends Notifier<CommentsState> {
      }.values.take(500),
    );
  
@@ -721,7 +726,7 @@ index 013f39082a5acd7c7f9e69549875958764c6b134..0abc845f257d6aad8eb1e1ea41d3c535
    static CommentEntry _updateEntry(
      CommentEntry entry,
      String id,
-@@ -308,7 +350,9 @@ class CommentsController extends Notifier<CommentsState> {
+@@ -320,7 +361,9 @@ class CommentsController extends Notifier<CommentsState> {
      final generation = ++_generation;
      final r = _repository, selected = sort ?? state.sort;
      final scope = r.accountScope, epoch = r.sessionEpoch;
@@ -732,7 +737,7 @@ index 013f39082a5acd7c7f9e69549875958764c6b134..0abc845f257d6aad8eb1e1ea41d3c535
      state = state.copy(
        sort: selected,
        loading: true,
-@@ -326,16 +370,32 @@ class CommentsController extends Notifier<CommentsState> {
+@@ -338,21 +381,40 @@ class CommentsController extends Notifier<CommentsState> {
        replyLoadFailed: reset ? false : null,
      );
      try {
@@ -746,17 +751,30 @@ index 013f39082a5acd7c7f9e69549875958764c6b134..0abc845f257d6aad8eb1e1ea41d3c535
 -      if (!_current(generation, scope, epoch)) return;
 -      final previousCount = reset ? 0 : state.items.length;
 -      final items = _merge(reset ? [] : state.items, p.items);
+-      _mainPages.record(
+-        ref.read(savedCommentFilterProvider),
+-        items.skip(previousCount),
+-        reset: page == 1,
+-      );
 +      var page = reset ? 1 : state.page + 1;
 +      var cursor = baseCursor;
 +      var items = baseItems;
 +      CommentPage p;
 +      var attempts = 0;
++      final savedFilter = ref.read(savedCommentFilterProvider);
 +      // A whole server page may be hidden by the local blacklist. Keep reading
 +      // a bounded number of pages so one hidden page does not end paging.
 +      while (true) {
 +        p = await r.load(oid, page, selected, _read, cursor: cursor);
 +        if (!_current(generation, scope, epoch)) return;
-+        items = _filterEntries(_merge(items, p.items));
++        final before = items.length;
++        final merged = _merge(items, p.items);
++        _mainPages.record(
++          savedFilter,
++          merged.skip(before),
++          reset: reset && attempts == 0,
++        );
++        items = _filterEntries(merged);
 +        attempts++;
 +        final hadBlocked = p.items.any(_isBlocked);
 +        if (!p.hasMore ||
@@ -775,7 +793,7 @@ index 013f39082a5acd7c7f9e69549875958764c6b134..0abc845f257d6aad8eb1e1ea41d3c535
        state = state.copy(
          items: items,
          page: page,
-@@ -394,20 +454,33 @@ class CommentsController extends Notifier<CommentsState> {
+@@ -416,20 +478,33 @@ class CommentsController extends Notifier<CommentsState> {
        final selected = result.page.items.where(
          (entry) => entry.id == location.focusId,
        );
@@ -816,7 +834,7 @@ index 013f39082a5acd7c7f9e69549875958764c6b134..0abc845f257d6aad8eb1e1ea41d3c535
      } catch (error) {
        if (_current(generation, scope, epoch) &&
            replyGeneration == _replyGeneration) {
-@@ -484,31 +557,46 @@ class CommentsController extends Notifier<CommentsState> {
+@@ -506,36 +581,53 @@ class CommentsController extends Notifier<CommentsState> {
      _replies = RequestCancellation();
      final generation = _generation, replyGeneration = ++_replyGeneration;
      final r = _repository, scope = r.accountScope, epoch = r.sessionEpoch;
@@ -853,7 +871,14 @@ index 013f39082a5acd7c7f9e69549875958764c6b134..0abc845f257d6aad8eb1e1ea41d3c535
 +            replyGeneration != _replyGeneration) {
 +          return;
 +        }
-+        items = _filterEntries(_merge(items, p.items));
++        final before = items.length;
++        final merged = _merge(items, p.items);
++        _replyPages.record(
++          ref.read(savedCommentFilterProvider),
++          merged.skip(before),
++          reset: page == 1,
++        );
++        items = _filterEntries(merged);
 +        attempts++;
 +        final hadBlocked = p.items.any(_isBlocked);
 +        if (!p.hasMore ||
@@ -866,6 +891,11 @@ index 013f39082a5acd7c7f9e69549875958764c6b134..0abc845f257d6aad8eb1e1ea41d3c535
 +        replyCursor = p.nextCursor;
        }
 -      final items = _merge(state.replyItems, p.items);
+-      _replyPages.record(
+-        ref.read(savedCommentFilterProvider),
+-        items.skip(state.replyItems.length),
+-        reset: page == 1,
+-      );
        state = state.copy(
          replyItems: items,
          upperId: p.upperId,
@@ -879,7 +909,7 @@ index 013f39082a5acd7c7f9e69549875958764c6b134..0abc845f257d6aad8eb1e1ea41d3c535
          replyLoading: false,
        );
      } catch (e) {
-@@ -803,14 +891,17 @@ class CommentsController extends Notifier<CommentsState> {
+@@ -830,14 +922,17 @@ class CommentsController extends Notifier<CommentsState> {
          : '$label已提交，请刷新确认显示状态';
      if (rootId == null) {
        state = state.copy(
@@ -899,7 +929,7 @@ index 013f39082a5acd7c7f9e69549875958764c6b134..0abc845f257d6aad8eb1e1ea41d3c535
            : c;
        // In forward order, unread pages still precede the new reply.
        final waitForPage =
-@@ -821,8 +912,8 @@ class CommentsController extends Notifier<CommentsState> {
+@@ -848,8 +943,8 @@ class CommentsController extends Notifier<CommentsState> {
          replyItems: state.openRoot?.id != rootId || waitForPage
              ? null
              : state.replySort == CommentSort.latest
@@ -912,7 +942,7 @@ index 013f39082a5acd7c7f9e69549875958764c6b134..0abc845f257d6aad8eb1e1ea41d3c535
        );
 diff --git a/lib/features/feed/application/dynamic_updates_controller.dart b/lib/features/feed/application/dynamic_updates_controller.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..b9d07ebf068a1bc357eb9861741282c14276b16c
+index 0000000..b9d07eb
 --- /dev/null
 +++ b/lib/features/feed/application/dynamic_updates_controller.dart
 @@ -0,0 +1,144 @@
@@ -1061,7 +1091,7 @@ index 0000000000000000000000000000000000000000..b9d07ebf068a1bc357eb9861741282c1
 +  }
 +}
 diff --git a/lib/features/feed/application/feed_controller.dart b/lib/features/feed/application/feed_controller.dart
-index a58f909eb5cabb338a0db3eda78477a5d8181c3e..809c895df6bf96403b96eec035e7ed3ba89a1ee3 100644
+index a58f909..809c895 100644
 --- a/lib/features/feed/application/feed_controller.dart
 +++ b/lib/features/feed/application/feed_controller.dart
 @@ -8,6 +8,8 @@ import '../../../domain/request_cancellation.dart';
@@ -1206,7 +1236,7 @@ index a58f909eb5cabb338a0db3eda78477a5d8181c3e..809c895df6bf96403b96eec035e7ed3b
    }
  }
 diff --git a/lib/features/feed/application/filtered_feed_index.dart b/lib/features/feed/application/filtered_feed_index.dart
-index 64fe9390f9820c3a36ad99058e5439f481adedb4..646799e8a005a69a5416e0da95c96873b6eb6545 100644
+index 64fe939..646799e 100644
 --- a/lib/features/feed/application/filtered_feed_index.dart
 +++ b/lib/features/feed/application/filtered_feed_index.dart
 @@ -19,7 +19,7 @@ final class FilteredFeedIndex {
@@ -1219,10 +1249,10 @@ index 64fe9390f9820c3a36ad99058e5439f481adedb4..646799e8a005a69a5416e0da95c96873
      _visible = filter.enabledFor(surface)
          ? (FeedItemIndex()..merge(_raw.items.where(_allows).toList()))
 diff --git a/lib/features/feed/application/home_controller.dart b/lib/features/feed/application/home_controller.dart
-index c0acac4780ec5cedee4decab3d08d21b93a7c9a5..eca8d938fa2e4c4fad151d1825a37a664db498a3 100644
+index 6ed5910..5af5288 100644
 --- a/lib/features/feed/application/home_controller.dart
 +++ b/lib/features/feed/application/home_controller.dart
-@@ -14,6 +14,7 @@ import '../domain/home_repository.dart';
+@@ -16,6 +16,7 @@ import '../domain/home_repository.dart';
  import '../domain/pgc_filter.dart';
  import 'watch_later_removal_controller.dart';
  import 'home_repository_provider.dart';
@@ -1230,7 +1260,7 @@ index c0acac4780ec5cedee4decab3d08d21b93a7c9a5..eca8d938fa2e4c4fad151d1825a37a66
  export 'home_repository_provider.dart';
  
  final homeControllerProvider = NotifierProvider.autoDispose
-@@ -409,6 +410,9 @@ final class HomeController extends Notifier<HomeState> {
+@@ -429,6 +430,9 @@ final class HomeController extends Notifier<HomeState> {
          limitReached: limitReached,
          unsubscribing: _pending,
        );
@@ -1241,7 +1271,7 @@ index c0acac4780ec5cedee4decab3d08d21b93a7c9a5..eca8d938fa2e4c4fad151d1825a37a66
        if (!_isCurrent(generation, cancellation, repository)) return;
        if (retain) {
 diff --git a/lib/features/feed/data/api_home_repository.dart b/lib/features/feed/data/api_home_repository.dart
-index 49465a3708ca5774baead76722d8cd0fb038afe8..23b86ee57696efaaf52fa02c8d81c9e2d9df6aad 100644
+index 49465a3..23b86ee 100644
 --- a/lib/features/feed/data/api_home_repository.dart
 +++ b/lib/features/feed/data/api_home_repository.dart
 @@ -21,6 +21,7 @@ final class ApiHomeRepository
@@ -1275,7 +1305,7 @@ index 49465a3708ca5774baead76722d8cd0fb038afe8..23b86ee57696efaaf52fa02c8d81c9e2
    Future<HomePage> loadAuthorFeed(
      HomeQuery query,
 diff --git a/lib/features/feed/domain/dynamic_author.dart b/lib/features/feed/domain/dynamic_author.dart
-index db8365e32f635f6e91c7f6b3db0a7d6a2b6c63a9..53ba48a3ee75271d0a33cc6379f586e5a3731a08 100644
+index db8365e..53ba48a 100644
 --- a/lib/features/feed/domain/dynamic_author.dart
 +++ b/lib/features/feed/domain/dynamic_author.dart
 @@ -46,3 +46,13 @@ abstract interface class HomeDynamicRepository {
@@ -1293,7 +1323,7 @@ index db8365e32f635f6e91c7f6b3db0a7d6a2b6c63a9..53ba48a3ee75271d0a33cc6379f586e5
 +  });
 +}
 diff --git a/lib/features/feed/presentation/feed_screen.dart b/lib/features/feed/presentation/feed_screen.dart
-index 84f0a20033208982d59721c28ef575048c405b82..f187ce8d166a17d2f0d6b56887b6e9e04d3485fe 100644
+index 84f0a20..f187ce8 100644
 --- a/lib/features/feed/presentation/feed_screen.dart
 +++ b/lib/features/feed/presentation/feed_screen.dart
 @@ -2,8 +2,12 @@ import 'package:material_ui/material_ui.dart';
@@ -1608,7 +1638,7 @@ index 84f0a20033208982d59721c28ef575048c405b82..f187ce8d166a17d2f0d6b56887b6e9e0
 +  final String? error;
 +}
 diff --git a/lib/features/feed/presentation/feed_video_grid.dart b/lib/features/feed/presentation/feed_video_grid.dart
-index 2fa1dd99e6e752cd7a624ac66fced5f31e4ea61d..c7a44a1f9ba84ed68e210dbe892168ae9c6bf9e3 100644
+index 2fa1dd9..c7a44a1 100644
 --- a/lib/features/feed/presentation/feed_video_grid.dart
 +++ b/lib/features/feed/presentation/feed_video_grid.dart
 @@ -1,3 +1,5 @@
@@ -1976,18 +2006,18 @@ index 2fa1dd99e6e752cd7a624ac66fced5f31e4ea61d..c7a44a1f9ba84ed68e210dbe892168ae
 +  };
 +}
 diff --git a/lib/features/feed/presentation/home_content.dart b/lib/features/feed/presentation/home_content.dart
-index 7994ca92466bbf876567af26d1c0344d60a1abae..ca9b782980758d30f07245d01059a6c0d7d2843e 100644
+index 275e915..7e2665d 100644
 --- a/lib/features/feed/presentation/home_content.dart
 +++ b/lib/features/feed/presentation/home_content.dart
-@@ -44,6 +44,7 @@ import 'pgc_home_header.dart';
- import 'favorite_folder_edit_dialog.dart';
+@@ -46,6 +46,7 @@ import 'home_feed_cards.dart';
+ import 'pgc_home_header.dart';
  import '../application/home_controller.dart';
  import '../application/dynamic_authors_controller.dart';
 +import '../application/dynamic_updates_controller.dart';
  import '../domain/dynamic_author.dart';
  import '../application/favorite_playback_queue.dart';
  import '../application/watch_later_removal_controller.dart';
-@@ -51,6 +52,52 @@ import '../domain/home_channel.dart';
+@@ -53,6 +54,52 @@ import '../domain/home_channel.dart';
  import '../domain/home_repository.dart';
  import '../domain/pgc_filter.dart';
  
@@ -2040,17 +2070,17 @@ index 7994ca92466bbf876567af26d1c0344d60a1abae..ca9b782980758d30f07245d01059a6c0
  final class HomeContent extends ConsumerStatefulWidget {
    const HomeContent({
      super.key,
-@@ -203,6 +250,9 @@ final class _HomeContentState extends ConsumerState<HomeContent> {
+@@ -209,6 +256,9 @@ final class _HomeContentState extends ConsumerState<HomeContent> {
          ? filteredFollowsProvider((query: query, status: followStatus))
          : homeControllerProvider(query);
      final feed = ref.watch(provider);
 +    final dynamicUpdates = isDynamic && author == null
 +        ? ref.watch(dynamicUpdatesProvider).count
 +        : 0;
-     final controller = ref.read(provider.notifier);
-     final pgcIndex = repository is HomePgcRepository && query.isPgcIndex;
-     final shelves = pgcIndex
-@@ -285,6 +335,23 @@ final class _HomeContentState extends ConsumerState<HomeContent> {
+     final canCreateFolder =
+         query.channel == HomeChannel.favorites &&
+         query.section == '我创建的收藏夹' &&
+@@ -302,6 +352,23 @@ final class _HomeContentState extends ConsumerState<HomeContent> {
              controller: scrollController,
              physics: const AlwaysScrollableScrollPhysics(),
              slivers: [
@@ -2076,7 +2106,7 @@ index 7994ca92466bbf876567af26d1c0344d60a1abae..ca9b782980758d30f07245d01059a6c0
                    loading: () => const SliverToBoxAdapter(
 diff --git a/lib/features/local_blacklist/application/local_blacklist_controller.dart b/lib/features/local_blacklist/application/local_blacklist_controller.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..7bea83e3ba52f1b76f51f5990b4dc0bb788640a4
+index 0000000..7bea83e
 --- /dev/null
 +++ b/lib/features/local_blacklist/application/local_blacklist_controller.dart
 @@ -0,0 +1,137 @@
@@ -2219,7 +2249,7 @@ index 0000000000000000000000000000000000000000..7bea83e3ba52f1b76f51f5990b4dc0bb
 +}
 diff --git a/lib/features/local_blacklist/application/local_blocked_channels_controller.dart b/lib/features/local_blacklist/application/local_blocked_channels_controller.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..711bad77a547b1a424a7ccb5bc7f316cf6510a08
+index 0000000..711bad7
 --- /dev/null
 +++ b/lib/features/local_blacklist/application/local_blocked_channels_controller.dart
 @@ -0,0 +1,149 @@
@@ -2374,7 +2404,7 @@ index 0000000000000000000000000000000000000000..711bad77a547b1a424a7ccb5bc7f316c
 +}
 diff --git a/lib/features/local_blacklist/application/local_hidden_videos_controller.dart b/lib/features/local_blacklist/application/local_hidden_videos_controller.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..6ce9b1486005ec7e7698f844c153156b976d356d
+index 0000000..6ce9b14
 --- /dev/null
 +++ b/lib/features/local_blacklist/application/local_hidden_videos_controller.dart
 @@ -0,0 +1,143 @@
@@ -2523,7 +2553,7 @@ index 0000000000000000000000000000000000000000..6ce9b1486005ec7e7698f844c153156b
 +}
 diff --git a/lib/features/local_blacklist/data/settings_local_blocked_channel_repository.dart b/lib/features/local_blacklist/data/settings_local_blocked_channel_repository.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..1156d95e050b30cf5ada5f30789cec4309c9cee7
+index 0000000..1156d95
 --- /dev/null
 +++ b/lib/features/local_blacklist/data/settings_local_blocked_channel_repository.dart
 @@ -0,0 +1,90 @@
@@ -2619,7 +2649,7 @@ index 0000000000000000000000000000000000000000..1156d95e050b30cf5ada5f30789cec43
 +}
 diff --git a/lib/features/local_blacklist/data/settings_local_hidden_video_repository.dart b/lib/features/local_blacklist/data/settings_local_hidden_video_repository.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..aed0c82fb626f68b43fe3adc16b3e0b2b5bc1d04
+index 0000000..aed0c82
 --- /dev/null
 +++ b/lib/features/local_blacklist/data/settings_local_hidden_video_repository.dart
 @@ -0,0 +1,102 @@
@@ -2727,7 +2757,7 @@ index 0000000000000000000000000000000000000000..aed0c82fb626f68b43fe3adc16b3e0b2
 +}
 diff --git a/lib/features/local_blacklist/data/sqlite_local_blacklist_repository.dart b/lib/features/local_blacklist/data/sqlite_local_blacklist_repository.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..700b9ad24e1d4176f76ff97b510e1f4eb05a6899
+index 0000000..700b9ad
 --- /dev/null
 +++ b/lib/features/local_blacklist/data/sqlite_local_blacklist_repository.dart
 @@ -0,0 +1,76 @@
@@ -2809,7 +2839,7 @@ index 0000000000000000000000000000000000000000..700b9ad24e1d4176f76ff97b510e1f4e
 +}
 diff --git a/lib/features/local_blacklist/domain/local_blacklist_codec.dart b/lib/features/local_blacklist/domain/local_blacklist_codec.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..33c2877c5c329fd7895365da321655075f127ad6
+index 0000000..33c2877
 --- /dev/null
 +++ b/lib/features/local_blacklist/domain/local_blacklist_codec.dart
 @@ -0,0 +1,102 @@
@@ -2917,7 +2947,7 @@ index 0000000000000000000000000000000000000000..33c2877c5c329fd7895365da32165507
 +}
 diff --git a/lib/features/local_blacklist/domain/local_blacklist_entry.dart b/lib/features/local_blacklist/domain/local_blacklist_entry.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..34a3371419c25324054f343a4058382bbac7cd78
+index 0000000..34a3371
 --- /dev/null
 +++ b/lib/features/local_blacklist/domain/local_blacklist_entry.dart
 @@ -0,0 +1,21 @@
@@ -2944,7 +2974,7 @@ index 0000000000000000000000000000000000000000..34a3371419c25324054f343a4058382b
 +}
 diff --git a/lib/features/local_blacklist/domain/local_blacklist_repository.dart b/lib/features/local_blacklist/domain/local_blacklist_repository.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..1de52efb5facef11232c87ec23b212b7f8c4c38b
+index 0000000..1de52ef
 --- /dev/null
 +++ b/lib/features/local_blacklist/domain/local_blacklist_repository.dart
 @@ -0,0 +1,11 @@
@@ -2961,7 +2991,7 @@ index 0000000000000000000000000000000000000000..1de52efb5facef11232c87ec23b212b7
 +}
 diff --git a/lib/features/local_blacklist/domain/local_blocked_channel.dart b/lib/features/local_blacklist/domain/local_blocked_channel.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..d39b58a62d1063d3eea30df6c0224d4508fa48ae
+index 0000000..d39b58a
 --- /dev/null
 +++ b/lib/features/local_blacklist/domain/local_blocked_channel.dart
 @@ -0,0 +1,17 @@
@@ -2984,7 +3014,7 @@ index 0000000000000000000000000000000000000000..d39b58a62d1063d3eea30df6c0224d45
 +const localBlockedChannelMaximumNameRunes = 100;
 diff --git a/lib/features/local_blacklist/domain/local_blocked_channel_repository.dart b/lib/features/local_blacklist/domain/local_blocked_channel_repository.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..ebcdb9453fd4b6dad7850a1f5845cf38ad9a8bcb
+index 0000000..ebcdb94
 --- /dev/null
 +++ b/lib/features/local_blacklist/domain/local_blocked_channel_repository.dart
 @@ -0,0 +1,8 @@
@@ -2998,7 +3028,7 @@ index 0000000000000000000000000000000000000000..ebcdb9453fd4b6dad7850a1f5845cf38
 +}
 diff --git a/lib/features/local_blacklist/domain/local_hidden_video.dart b/lib/features/local_blacklist/domain/local_hidden_video.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..6aa5626ea61e96ecd2db37877ffeb0750ab75c88
+index 0000000..6aa5626
 --- /dev/null
 +++ b/lib/features/local_blacklist/domain/local_hidden_video.dart
 @@ -0,0 +1,22 @@
@@ -3026,7 +3056,7 @@ index 0000000000000000000000000000000000000000..6aa5626ea61e96ecd2db37877ffeb075
 +const localHiddenVideoMaximumAuthorRunes = 100;
 diff --git a/lib/features/local_blacklist/domain/local_hidden_video_repository.dart b/lib/features/local_blacklist/domain/local_hidden_video_repository.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..1f269718930009e6a426102f7420f565ad901e1e
+index 0000000..1f26971
 --- /dev/null
 +++ b/lib/features/local_blacklist/domain/local_hidden_video_repository.dart
 @@ -0,0 +1,8 @@
@@ -3040,7 +3070,7 @@ index 0000000000000000000000000000000000000000..1f269718930009e6a426102f7420f565
 +}
 diff --git a/lib/features/local_blacklist/presentation/local_blacklist_screen.dart b/lib/features/local_blacklist/presentation/local_blacklist_screen.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..3c16fc1477195451fb65fec1a67407433a253978
+index 0000000..3c16fc1
 --- /dev/null
 +++ b/lib/features/local_blacklist/presentation/local_blacklist_screen.dart
 @@ -0,0 +1,371 @@
@@ -3417,7 +3447,7 @@ index 0000000000000000000000000000000000000000..3c16fc1477195451fb65fec1a6740743
 +}
 diff --git a/lib/features/local_blacklist/presentation/local_blacklist_settings_tile.dart b/lib/features/local_blacklist/presentation/local_blacklist_settings_tile.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..6d61a67c78352c72972407423630ffeb880d4208
+index 0000000..6d61a67
 --- /dev/null
 +++ b/lib/features/local_blacklist/presentation/local_blacklist_settings_tile.dart
 @@ -0,0 +1,30 @@
@@ -3453,7 +3483,7 @@ index 0000000000000000000000000000000000000000..6d61a67c78352c72972407423630ffeb
 +}
 diff --git a/lib/features/local_blacklist/presentation/local_blocked_channels_screen.dart b/lib/features/local_blacklist/presentation/local_blocked_channels_screen.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..16a3a15d2fb84752c43c626ea4590b846edb53da
+index 0000000..16a3a15
 --- /dev/null
 +++ b/lib/features/local_blacklist/presentation/local_blocked_channels_screen.dart
 @@ -0,0 +1,145 @@
@@ -3604,7 +3634,7 @@ index 0000000000000000000000000000000000000000..16a3a15d2fb84752c43c626ea4590b84
 +}
 diff --git a/lib/features/local_blacklist/presentation/local_blocked_channels_settings_tile.dart b/lib/features/local_blacklist/presentation/local_blocked_channels_settings_tile.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..3023cffc27901f7a3e16ebdfc6911330cc332e11
+index 0000000..3023cff
 --- /dev/null
 +++ b/lib/features/local_blacklist/presentation/local_blocked_channels_settings_tile.dart
 @@ -0,0 +1,29 @@
@@ -3639,7 +3669,7 @@ index 0000000000000000000000000000000000000000..3023cffc27901f7a3e16ebdfc6911330
 +}
 diff --git a/lib/features/local_blacklist/presentation/local_hidden_videos_screen.dart b/lib/features/local_blacklist/presentation/local_hidden_videos_screen.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..d80496a3496c6662b4bddc9275dc55d2a1df7fc2
+index 0000000..d80496a
 --- /dev/null
 +++ b/lib/features/local_blacklist/presentation/local_hidden_videos_screen.dart
 @@ -0,0 +1,146 @@
@@ -3791,7 +3821,7 @@ index 0000000000000000000000000000000000000000..d80496a3496c6662b4bddc9275dc55d2
 +}
 diff --git a/lib/features/local_blacklist/presentation/local_hidden_videos_settings_tile.dart b/lib/features/local_blacklist/presentation/local_hidden_videos_settings_tile.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..86092274d050c90b191316ba07d0291b79ef87be
+index 0000000..8609227
 --- /dev/null
 +++ b/lib/features/local_blacklist/presentation/local_hidden_videos_settings_tile.dart
 @@ -0,0 +1,29 @@
@@ -3825,7 +3855,7 @@ index 0000000000000000000000000000000000000000..86092274d050c90b191316ba07d0291b
 +  );
 +}
 diff --git a/lib/features/profile/presentation/profile_header.dart b/lib/features/profile/presentation/profile_header.dart
-index 649e3f3a85d7af7062dcc92f58f610bcb97a8cd9..f21e551e84ce5bad638b6a3c966b99fff88fd9dd 100644
+index 649e3f3..f21e551 100644
 --- a/lib/features/profile/presentation/profile_header.dart
 +++ b/lib/features/profile/presentation/profile_header.dart
 @@ -34,8 +34,11 @@ class ProfileHeader extends StatefulWidget {
@@ -3882,7 +3912,7 @@ index 649e3f3a85d7af7062dcc92f58f610bcb97a8cd9..f21e551e84ce5bad638b6a3c966b99ff
                                    value: 'report',
                                    enabled: widget.onReport != null,
 diff --git a/lib/features/profile/presentation/profile_screen.dart b/lib/features/profile/presentation/profile_screen.dart
-index fdb2689f95ce0225fae258f0d192d6d7e797309a..3e2c0b0add1d8177a59f91583b6c02326eb07bf4 100644
+index e38f4dd..8c20d4b 100644
 --- a/lib/features/profile/presentation/profile_screen.dart
 +++ b/lib/features/profile/presentation/profile_screen.dart
 @@ -30,6 +30,7 @@ import '../../../shared/ui/scroll_collapsing_header.dart';
@@ -3890,10 +3920,10 @@ index fdb2689f95ce0225fae258f0d192d6d7e797309a..3e2c0b0add1d8177a59f91583b6c0232
  import '../../../shared/ui/workspace_link.dart';
  import '../../auth/application/auth_controller.dart';
 +import '../../local_blacklist/application/local_blacklist_controller.dart';
+ import '../../settings/application/settings_controller.dart';
  import 'profile_header.dart';
  import 'profile_details_dialog.dart';
- import 'profile_report_dialog.dart';
-@@ -75,6 +76,7 @@ class ProfileScreen extends ConsumerStatefulWidget {
+@@ -76,6 +77,7 @@ class ProfileScreen extends ConsumerStatefulWidget {
  
  class _ProfileScreenState extends ConsumerState<ProfileScreen> {
    RequestCancellation? _reportCancellation;
@@ -3901,7 +3931,7 @@ index fdb2689f95ce0225fae258f0d192d6d7e797309a..3e2c0b0add1d8177a59f91583b6c0232
    late final _pagingProgress = TabPagingProgress(
      widget.initialSection.index.toDouble(),
    );
-@@ -180,6 +182,54 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
+@@ -181,6 +183,54 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
      await ref.read(provider.notifier).setBlocked(blocked);
    }
  
@@ -3956,7 +3986,7 @@ index fdb2689f95ce0225fae258f0d192d6d7e797309a..3e2c0b0add1d8177a59f91583b6c0232
    @override
    void dispose() {
      _reportCancellation?.cancel();
-@@ -248,6 +298,9 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
+@@ -249,6 +299,9 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
        authControllerProvider.select((state) => (state.mid, state.isSignedIn)),
      );
      final isSelf = widget.isSelf || accountMid == widget.id.value;
@@ -3966,7 +3996,7 @@ index fdb2689f95ce0225fae258f0d192d6d7e797309a..3e2c0b0add1d8177a59f91583b6c0232
      final actions = isSelf || !signedIn
          ? const ProfileActionsState()
          : ref.watch(actionsProvider);
-@@ -327,6 +380,9 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
+@@ -328,6 +381,9 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
                          blocked: signedIn ? actions.blocked : false,
                          blockBusy: actions.busy,
                          onBlock: _block,
@@ -3977,7 +4007,7 @@ index fdb2689f95ce0225fae258f0d192d6d7e797309a..3e2c0b0add1d8177a59f91583b6c0232
                          details: details,
                          onOpenAvatar: switch (p.avatarUrl) {
 diff --git a/lib/features/search/application/search_controller.dart b/lib/features/search/application/search_controller.dart
-index 440ed32eab5ea579f048d7d4ec1f299a97752dff..5c6170efd80320fa8601bdc56c4758bd165e69ab 100644
+index 440ed32..5c6170e 100644
 --- a/lib/features/search/application/search_controller.dart
 +++ b/lib/features/search/application/search_controller.dart
 @@ -2,6 +2,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -4140,7 +4170,7 @@ index 440ed32eab5ea579f048d7d4ec1f299a97752dff..5c6170efd80320fa8601bdc56c4758bd
          loadingMore: false,
        );
 diff --git a/lib/features/settings/data/github_update_repository.dart b/lib/features/settings/data/github_update_repository.dart
-index a50d971f14ddfd86db7fbf2c2b16784399c73ef9..bfd953967f840952ded556d6c5a8abf2138103cb 100644
+index a50d971..bfd9539 100644
 --- a/lib/features/settings/data/github_update_repository.dart
 +++ b/lib/features/settings/data/github_update_repository.dart
 @@ -3,6 +3,7 @@ import 'dart:convert';
@@ -4202,7 +4232,7 @@ index a50d971f14ddfd86db7fbf2c2b16784399c73ef9..bfd953967f840952ded556d6c5a8abf2
            id <= 0 ||
            size is! int ||
 diff --git a/lib/features/settings/domain/app_update.dart b/lib/features/settings/domain/app_update.dart
-index 6f57a5986d1dfca00437350fe2c67598d66ea999..58c95cc96adb98f6ca550a1d697787387306dccf 100644
+index bac6696..df466c1 100644
 --- a/lib/features/settings/domain/app_update.dart
 +++ b/lib/features/settings/domain/app_update.dart
 @@ -1,15 +1,22 @@
@@ -4232,7 +4262,7 @@ index 6f57a5986d1dfca00437350fe2c67598d66ea999..58c95cc96adb98f6ca550a1d69778738
    );
  
 diff --git a/lib/features/settings/presentation/recommendation_settings_section.dart b/lib/features/settings/presentation/recommendation_settings_section.dart
-index afb6e027c9af9e7a920b4bf10222205e0199a0ac..fe1b132a844831ea7af2a37141a3616e8bbecdaf 100644
+index ef1013e..c355bed 100644
 --- a/lib/features/settings/presentation/recommendation_settings_section.dart
 +++ b/lib/features/settings/presentation/recommendation_settings_section.dart
 @@ -6,6 +6,9 @@ import '../../../shared/ui/app_dialog.dart';
@@ -4242,10 +4272,10 @@ index afb6e027c9af9e7a920b4bf10222205e0199a0ac..fe1b132a844831ea7af2a37141a3616e
 +import '../../local_blacklist/presentation/local_blacklist_settings_tile.dart';
 +import '../../local_blacklist/presentation/local_hidden_videos_settings_tile.dart';
 +import '../../local_blacklist/presentation/local_blocked_channels_settings_tile.dart';
+ import 'keyword_filter_tile.dart';
  
  final class RecommendationSettingsSection extends StatefulWidget {
-   const RecommendationSettingsSection({
-@@ -122,6 +125,11 @@ final class _RecommendationSettingsSectionState
+@@ -102,6 +105,11 @@ final class _RecommendationSettingsSectionState
      return Column(
        crossAxisAlignment: CrossAxisAlignment.stretch,
        children: [
@@ -4258,7 +4288,7 @@ index afb6e027c9af9e7a920b4bf10222205e0199a0ac..fe1b132a844831ea7af2a37141a3616e
            SettingChoice<RecommendationSource>(
              title: '推荐来源',
 diff --git a/lib/features/video/data/api_video_extras_repository.dart b/lib/features/video/data/api_video_extras_repository.dart
-index 180e3bc998bb45bb2f62fb424a4a3b8e5f69fad9..8d85d8d255cef2962547b791adc30258f0b82a70 100644
+index 180e3bc..8d85d8d 100644
 --- a/lib/features/video/data/api_video_extras_repository.dart
 +++ b/lib/features/video/data/api_video_extras_repository.dart
 @@ -7,9 +7,11 @@ import '../../../shared/data/video_access_mapper.dart';
@@ -4293,7 +4323,7 @@ index 180e3bc998bb45bb2f62fb424a4a3b8e5f69fad9..8d85d8d255cef2962547b791adc30258
      VideoId id, {
      required RequestCancellation cancellation,
 diff --git a/lib/shared/application/recommendation_filter_provider.dart b/lib/shared/application/recommendation_filter_provider.dart
-index 9b07f93c699260a0a9acae6c3739f291e1991c05..79e3f8803872f6bb711eea117c661bc0f4bbd883 100644
+index 9b07f93..79e3f88 100644
 --- a/lib/shared/application/recommendation_filter_provider.dart
 +++ b/lib/shared/application/recommendation_filter_provider.dart
 @@ -1,6 +1,9 @@
@@ -4320,7 +4350,7 @@ index 9b07f93c699260a0a9acae6c3739f291e1991c05..79e3f8803872f6bb711eea117c661bc0
  );
 diff --git a/lib/shared/application/video_tag_lookup_provider.dart b/lib/shared/application/video_tag_lookup_provider.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..07ebbc679ee30911e356f4dba4906b021b64e51a
+index 0000000..07ebbc6
 --- /dev/null
 +++ b/lib/shared/application/video_tag_lookup_provider.dart
 @@ -0,0 +1,7 @@
@@ -4332,7 +4362,7 @@ index 0000000000000000000000000000000000000000..07ebbc679ee30911e356f4dba4906b02
 +/// lookup is unavailable (for example in minimal provider trees).
 +final videoTagLookupProvider = Provider<VideoTagLookup?>((ref) => null);
 diff --git a/lib/shared/ui/comment_more_menu.dart b/lib/shared/ui/comment_more_menu.dart
-index b8eef2ab94fc638286e8aa21cd8829cbbe412d96..ec0afbc66ba11e60fa05604d402599dbd7e9ebe5 100644
+index b8eef2a..ec0afbc 100644
 --- a/lib/shared/ui/comment_more_menu.dart
 +++ b/lib/shared/ui/comment_more_menu.dart
 @@ -7,12 +7,13 @@ import '../../features/comments/application/comment_image_saver.dart';
@@ -4393,7 +4423,7 @@ index b8eef2ab94fc638286e8aa21cd8829cbbe412d96..ec0afbc66ba11e60fa05604d402599db
    if (!context.mounted || !current()) return;
    if (success) {
 diff --git a/lib/shared/ui/video_card.dart b/lib/shared/ui/video_card.dart
-index 2a7e8d180418f8a07b5aac1e2047364705292643..4cb7977ff5bd866fa2873b8c1e10a658328b57e1 100644
+index 2a7e8d1..4cb7977 100644
 --- a/lib/shared/ui/video_card.dart
 +++ b/lib/shared/ui/video_card.dart
 @@ -70,6 +70,8 @@ enum _OpenAction { current, background, author, preview }
@@ -4424,10 +4454,23 @@ index 2a7e8d180418f8a07b5aac1e2047364705292643..4cb7977ff5bd866fa2873b8c1e10a658
      VideoCardMenuAction.cancelWatchLater => '取消稍后再看',
      VideoCardMenuAction.removeWatchLater => '取消稍后再看',
 diff --git a/packages/bili_api/lib/src/api_client.dart b/packages/bili_api/lib/src/api_client.dart
-index a43705a844f04f298db1b4e484dc06a6af3e186b..8a1648c8761c45b499b12425e2947ee287d16269 100644
+index cfacee5..40ae1e7 100644
 --- a/packages/bili_api/lib/src/api_client.dart
 +++ b/packages/bili_api/lib/src/api_client.dart
-@@ -1375,7 +1375,7 @@ final class BiliApiClient {
+@@ -1283,6 +1283,12 @@ final class BiliApiClient {
+             : 'https://www.bilibili.com',
+         'Cookie': cookie,
+       };
++      if (uri.path == '/x/v2/reply/add') {
++        final accountMid = cookieValue(cookie, 'DedeUserID');
++        if (accountMid != null) {
++          headers.addAll(appWebIdentityHeaders(accountMid));
++        }
++      }
+       final operation = upload != null
+           ? (transport as ApiMultipartTransport).postMultipart(
+               uri,
+@@ -1379,7 +1385,7 @@ final class BiliApiClient {
      const endpoint = 'video_tags';
      final data = await _jsonValue(
        _api.replace(
@@ -4436,7 +4479,7 @@ index a43705a844f04f298db1b4e484dc06a6af3e186b..8a1648c8761c45b499b12425e2947ee2
          queryParameters: {'bvid': bvid},
        ),
        endpoint,
-@@ -1392,6 +1392,35 @@ final class BiliApiClient {
+@@ -1396,6 +1402,35 @@ final class BiliApiClient {
      return List.unmodifiable(tags);
    }
  
@@ -4472,19 +4515,7 @@ index a43705a844f04f298db1b4e484dc06a6af3e186b..8a1648c8761c45b499b12425e2947ee2
    Future<List<ApiVideoSummary>> getRelatedVideos(
      String bvid, {
      ApiRequestContext? context,
-@@ -1850,9 +1879,8 @@ final class BiliApiClient {
-           .map((v) => _commentImage(_commentMap(v)['img_src']))
-           .whereType<Uri>(),
-     );
--    final location = _text(
--      _commentMap(entry['reply_control'])['location'],
--    )?.trim();
-+    final location = _text(_commentMap(entry['reply_control'])['location'])
-+        ?.trim();
-     final card = _commentMap(_commentMap(member['user_sailing'])['cardbg']);
-     final fan = _commentMap(card['fan']);
-     final pendant = _commentMap(member['pendant']);
-@@ -3320,9 +3348,9 @@ final class BiliApiClient {
+@@ -3345,9 +3380,9 @@ final class BiliApiClient {
  
    static Map<String, String> _playurlWebContext() {
      final random = Random.secure();
@@ -4497,8 +4528,36 @@ index a43705a844f04f298db1b4e484dc06a6af3e186b..8a1648c8761c45b499b12425e2947ee2
      // Web player context uses fresh noise, never real device fingerprints.
      return {
        'gaia_source': 'pre-load',
+diff --git a/packages/bili_api/lib/src/app_profile.dart b/packages/bili_api/lib/src/app_profile.dart
+index ff4f300..2133b47 100644
+--- a/packages/bili_api/lib/src/app_profile.dart
++++ b/packages/bili_api/lib/src/app_profile.dart
+@@ -107,6 +107,23 @@ Map<String, String> appAccountHeaders(String accountMid) {
+   };
+ }
+ 
++/// Client identity expected by Bilibili's comment risk control.
++///
++/// The Web comment form still uses the logged-in Web cookies, but modern
++/// Bilibili risk checks treat a browser-like form without these headers as a
++/// less trusted client and silently restrict the new comment to its author.
++Map<String, String> appWebIdentityHeaders(String accountMid) {
++  if (!RegExp(r'^[1-9][0-9]{0,19}$').hasMatch(accountMid)) {
++    return const {};
++  }
++  return {
++    'env': 'prod',
++    'app-key': ApiAppProfile.phone.appKeyHeader,
++    'x-bili-aurora-zone': 'sh001',
++    ...appAccountHeaders(accountMid),
++  };
++}
++
+ String _deviceToken(String value, String fallback) =>
+     value.isNotEmpty &&
+         value.length <= 100 &&
 diff --git a/packages/bili_api/lib/src/clients/home_client.dart b/packages/bili_api/lib/src/clients/home_client.dart
-index 588b487b90cf07a0cdc4772690b014276bdf62bc..74025bf6cd35e7284276e6b3beed4c7639a81539 100644
+index 588b487..74025bf 100644
 --- a/packages/bili_api/lib/src/clients/home_client.dart
 +++ b/packages/bili_api/lib/src/clients/home_client.dart
 @@ -60,6 +60,49 @@ final class HomeClient {
@@ -4551,8 +4610,31 @@ index 588b487b90cf07a0cdc4772690b014276bdf62bc..74025bf6cd35e7284276e6b3beed4c76
    Future<void> removeFavorite(
      String folderId,
      String aid, {
+diff --git a/packages/bili_api/lib/src/cookies.dart b/packages/bili_api/lib/src/cookies.dart
+index 3d25370..4263dca 100644
+--- a/packages/bili_api/lib/src/cookies.dart
++++ b/packages/bili_api/lib/src/cookies.dart
+@@ -1,5 +1,18 @@
+ import 'dart:io';
+ 
++/// Reads one cookie value from a serialized `Cookie` request header.
++String? cookieValue(String? header, String name) {
++  if (header == null) return null;
++  for (final part in header.split(';')) {
++    final entry = part.trim();
++    final separator = entry.indexOf('=');
++    if (separator > 0 && entry.substring(0, separator) == name) {
++      return entry.substring(separator + 1).trim();
++    }
++  }
++  return null;
++}
++
+ final class ApiCookieJar {
+   final List<_StoredCookie> _cookies = [];
+   int _generation = 0;
 diff --git a/packages/bili_api/lib/src/models.dart b/packages/bili_api/lib/src/models.dart
-index c1dc36d376553a7e8b88cec1d3179d2c782c332e..47082e115ef650713e0dadb8b3261705e12f2a19 100644
+index 6ae18bf..6cae3ef 100644
 --- a/packages/bili_api/lib/src/models.dart
 +++ b/packages/bili_api/lib/src/models.dart
 @@ -107,6 +107,14 @@ final class ApiSessionPage extends ApiPage<ApiInboxEntry> {
@@ -4570,8 +4652,31 @@ index c1dc36d376553a7e8b88cec1d3179d2c782c332e..47082e115ef650713e0dadb8b3261705
  final class ApiVideoSummary {
    const ApiVideoSummary({
      required this.bvid,
+diff --git a/packages/bili_api/lib/src/web_device_context.dart b/packages/bili_api/lib/src/web_device_context.dart
+index a200903..e3aa191 100644
+--- a/packages/bili_api/lib/src/web_device_context.dart
++++ b/packages/bili_api/lib/src/web_device_context.dart
+@@ -2,6 +2,7 @@ import 'dart:async';
+ import 'dart:convert';
+ import 'dart:io';
+ 
++import 'app_profile.dart';
+ import 'cookies.dart';
+ import 'models.dart';
+ import 'risk_control.dart';
+@@ -158,6 +159,10 @@ final class WebDeviceContext {
+         'Accept': 'application/json',
+         'Cookie': ?temporary.headerFor(uri, now: clock()),
+       };
++      final accountMid = cookieValue(headers['Cookie'], 'DedeUserID');
++      if (accountMid != null) {
++        headers.addAll(appWebIdentityHeaders(accountMid));
++      }
+       final remaining = deadline.difference(clock());
+       try {
+         final operation = body == null
 diff --git a/tool/build-android-development.ps1 b/tool/build-android-development.ps1
-index 931a6dc9391a52f6d854ef0f2bff55efb6daa1b9..e4ebc39f70eadb3f448fff5659776b4460162302 100644
+index 931a6dc..e4ebc39 100644
 --- a/tool/build-android-development.ps1
 +++ b/tool/build-android-development.ps1
 @@ -29,6 +29,9 @@ try {

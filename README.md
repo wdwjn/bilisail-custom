@@ -31,7 +31,7 @@
 - 也可以到 **Actions → Build custom BiliSail APK → Run workflow** 手动运行：
   - `upstream_tag` 留空：用上游最新稳定版。
   - 想重打当前版本：勾选 `force_build`。
-  - 想用某个指定版本：填写例如 `v1.3.4+7`。
+  - 想用某个指定版本：填写例如 `v1.3.5+2`。
 - 新 APK 出现在仓库的 **Releases** 里，下载后直接覆盖安装即可。包名和签名不变时，登录状态和本地屏蔽记录会保留。
 - 如果只是要重新编译自己刚改过的补丁，推送到仓库就会自动触发构建并覆盖对应版本的 Release 附件。
 
@@ -46,4 +46,4 @@
 - 上游更新如果改到了补丁涉及的同一段代码，GitHub Actions 会报补丁冲突并停止，不会发布半成品 APK。这时需要把 `patches/custom.patch` 更新到新版本后重新推送。没有冲突时不需要人工处理。
 - 如果发布 Release 时报 `403` 或 `Resource not accessible by integration`，到仓库 **Settings → Actions → General → Workflow permissions**，选 **Read and write permissions** 后重新运行。
 
-当前补丁已按上游 `v1.3.4+7` 适配；第一次运行默认使用的正式版也是它。
+当前补丁已按上游 `v1.3.5+2` 适配；第一次运行默认使用的正式版也是它。
