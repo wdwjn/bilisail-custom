@@ -4454,23 +4454,21 @@ index 2a7e8d1..4cb7977 100644
      VideoCardMenuAction.cancelWatchLater => '取消稍后再看',
      VideoCardMenuAction.removeWatchLater => '取消稍后再看',
 diff --git a/packages/bili_api/lib/src/api_client.dart b/packages/bili_api/lib/src/api_client.dart
-index cfacee5..40ae1e7 100644
+index cfacee5..0fe9e56 100644
 --- a/packages/bili_api/lib/src/api_client.dart
 +++ b/packages/bili_api/lib/src/api_client.dart
-@@ -1283,6 +1283,12 @@ final class BiliApiClient {
+@@ -1283,6 +1283,10 @@ final class BiliApiClient {
              : 'https://www.bilibili.com',
          'Cookie': cookie,
        };
-+      if (uri.path == '/x/v2/reply/add') {
-+        final accountMid = cookieValue(cookie, 'DedeUserID');
-+        if (accountMid != null) {
-+          headers.addAll(appWebIdentityHeaders(accountMid));
-+        }
++      final accountMid = cookieValue(cookie, 'DedeUserID');
++      if (accountMid != null) {
++        headers.addAll(appWebIdentityHeaders(accountMid));
 +      }
        final operation = upload != null
            ? (transport as ApiMultipartTransport).postMultipart(
                uri,
-@@ -1379,7 +1385,7 @@ final class BiliApiClient {
+@@ -1379,7 +1383,7 @@ final class BiliApiClient {
      const endpoint = 'video_tags';
      final data = await _jsonValue(
        _api.replace(
@@ -4479,7 +4477,7 @@ index cfacee5..40ae1e7 100644
          queryParameters: {'bvid': bvid},
        ),
        endpoint,
-@@ -1396,6 +1402,35 @@ final class BiliApiClient {
+@@ -1396,6 +1400,35 @@ final class BiliApiClient {
      return List.unmodifiable(tags);
    }
  
@@ -4515,7 +4513,7 @@ index cfacee5..40ae1e7 100644
    Future<List<ApiVideoSummary>> getRelatedVideos(
      String bvid, {
      ApiRequestContext? context,
-@@ -3345,9 +3380,9 @@ final class BiliApiClient {
+@@ -3345,9 +3378,9 @@ final class BiliApiClient {
  
    static Map<String, String> _playurlWebContext() {
      final random = Random.secure();
@@ -4528,6 +4526,21 @@ index cfacee5..40ae1e7 100644
      // Web player context uses fresh noise, never real device fingerprints.
      return {
        'gaia_source': 'pre-load',
+@@ -3907,7 +3940,13 @@ final class BiliApiClient {
+     };
+     if (includeWebIdentity) {
+       final cookie = cookieJar.headerFor(uri, now: _clock());
+-      if (cookie != null) headers['Cookie'] = cookie;
++      if (cookie != null) {
++        headers['Cookie'] = cookie;
++        final accountMid = cookieValue(cookie, 'DedeUserID');
++        if (accountMid != null) {
++          headers.addAll(appWebIdentityHeaders(accountMid));
++        }
++      }
+     }
+     final response = await _sendWithRetry(
+       uri,
 diff --git a/packages/bili_api/lib/src/app_profile.dart b/packages/bili_api/lib/src/app_profile.dart
 index ff4f300..2133b47 100644
 --- a/packages/bili_api/lib/src/app_profile.dart
